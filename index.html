@@ -1,0 +1,1571 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#17110d">
+<title>Výčep VR</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#100d0b;font-family:Arial,sans-serif}
+canvas{display:block}
+#hud{position:fixed;z-index:5;left:12px;top:12px;color:#fff;background:#000b;padding:12px;border-radius:12px;max-width:455px;line-height:1.35;backdrop-filter:blur(8px)}
+#hud p{margin:4px 0;font-size:13px}
+button{margin:4px;padding:8px 10px;border:0;border-radius:8px;font-weight:700;background:#f0c45f;cursor:pointer}
+#tip{position:fixed;z-index:5;right:12px;bottom:12px;color:#fff;background:#000a;padding:10px 12px;border-radius:10px;max-width:430px;font-size:12px;line-height:1.4}
+</style>
+</head>
+<body>
+<div id="hud">
+  <b>🍺 Výčep VR</b>
+  <p id="order">Další objednávka: hladinka 500 ml</p>
+  <p>Skóre <span id="score">0</span> b | Obslouženo <span id="served">0</span>/8</p>
+  <p>Objem <span id="fill">0</span> ml | Pěna <span id="foam">0</span>% | Ztráty <span id="waste">0</span> ml</p>
+  <p id="msg">Levou páčkou se pohybuješ, pravou se otáčíš.</p>
+  <button id="pour">Držet čepování</button><button id="serve">Podat pivo</button><button id="reset">Nová sklenice</button>
+</div>
+
+<div id="runtimeError" style="display:none;position:fixed;z-index:9999;left:20px;right:20px;bottom:20px;padding:14px;border-radius:10px;background:#7a1111;color:white;font:14px Arial"></div>
+<div id="tip"><b>VR:</b> levá páčka = chůze, pravá = otáčení. Grip = půllitr. Trigger u páky = čepování. Pivo odevzdej položením na zelený tácek.</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+window.addEventListener('error',e=>{const box=document.getElementById('runtimeError');if(box){box.style.display='block';box.textContent='Chyba hry: '+(e.message||'neznama chyba')}});
+window.addEventListener('unhandledrejection',e=>{const box=document.getElementById('runtimeError');if(box){box.style.display='block';box.textContent='Chyba hry: '+(e.reason?.message||e.reason||'neznama chyba')}});
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x17110d);
+scene.fog=new THREE.Fog(0x17110d,8,28);
+
+const camera=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,.01,60);
+camera.position.set(0,1.82,0);
+const rig=new THREE.Group();
+// Start uvnitr mistnosti, dal od baru. Kamera nema dalsi Z posun, aby nebyla za predni stenou.
+rig.position.set(-1.75,.22,2.05); // start vedle stolu, s volnym vyhledem na bar
+rig.add(camera);scene.add(rig);
+camera.rotation.set(0,0,0);
+
+const renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'});
+renderer.setSize(innerWidth,innerHeight);renderer.setPixelRatio(Math.min(devicePixelRatio,1.15));
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.08;
+renderer.xr.enabled=true;
+renderer.xr.setReferenceSpaceType('local-floor');
+// Quest 3: mírně nižší interní rozlišení výrazně pomáhá stabilnímu FPS.
+try{renderer.xr.setFramebufferScaleFactor(.82)}catch(e){}
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer,{optionalFeatures:['local-floor','bounded-floor','hand-tracking']}));
+
+
+// Zvukový engine bez externích souborů. Aktivuje se po prvním kliknutí nebo vstupu do VR.
+let audioCtx=null,masterGain=null,pourGain=null,spillGain=null,musicStarted=false,outdoorMusicStarted=false;
+function ensureAudio(){
+  if(!audioCtx){
+    audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    masterGain=audioCtx.createGain();masterGain.gain.value=.24;masterGain.connect(audioCtx.destination);
+    const makeNoiseLoop=(freq,q)=>{
+      const seconds=2,buf=audioCtx.createBuffer(1,audioCtx.sampleRate*seconds,audioCtx.sampleRate),d=buf.getChannelData(0);
+      for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*(.58+.42*Math.sin(i*.019));
+      const src=audioCtx.createBufferSource();src.buffer=buf;src.loop=true;
+      const f=audioCtx.createBiquadFilter();f.type='bandpass';f.frequency.value=freq;f.Q.value=q;
+      const g=audioCtx.createGain();g.gain.value=0;src.connect(f).connect(g).connect(masterGain);src.start();return g;
+    };
+    pourGain=makeNoiseLoop(720,.48);spillGain=makeNoiseLoop(420,.38);
+  }
+  if(audioCtx.state==='suspended')audioCtx.resume();
+  if(!musicStarted){musicStarted=true;startNoirMusic()}
+  if(!outdoorMusicStarted){outdoorMusicStarted=true;startOutdoorMusic()}
+}
+function tone(freq,duration=.25,volume=.03,type='sine',when=0){
+  if(!audioCtx)return;
+  const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.type=type;o.frequency.value=freq;
+  const t=audioCtx.currentTime+when;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(volume,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+duration);
+  o.connect(g).connect(masterGain);o.start(t);o.stop(t+duration+.04);
+}
+function startNoirMusic(){
+  if(!audioCtx)return;
+  const seq=[146.83,174.61,220,207.65,174.61,138.59,164.81,196];let step=0;
+  const play=()=>{if(!audioCtx)return;const f=seq[step%seq.length];tone(f,1.15,.014,'triangle');if(step%2===0)tone(f/2,1.7,.020,'sine',.03);if(step%4===3)tone(f*1.5,.55,.007,'sine',.42);step++;setTimeout(play,920)};play();
+}
+function startOutdoorMusic(){
+  if(!audioCtx)return;
+  const melody=[392,440,523.25,659.25,587.33,523.25,440,493.88];
+  const bass=[196,220,261.63,246.94];
+  let step=0;
+  const play=()=>{
+    if(!audioCtx)return;
+    // Hudba je slyšet jen venku za levou stěnou hospody.
+    const outside=rig.position.x<-6.15;
+    if(outside){
+      const f=melody[step%melody.length];
+      tone(f,.34,.012,'triangle');
+      if(step%2===0)tone(f*2,.15,.0045,'sine',.08);
+      if(step%2===0)tone(bass[Math.floor(step/2)%bass.length],.62,.010,'sine');
+    }
+    step++;setTimeout(play,420);
+  };
+  play();
+}
+function setLoopSound(gain,value){if(gain&&audioCtx)gain.gain.setTargetAtTime(value,audioCtx.currentTime,.045)}
+function playGlassBreak(){
+  ensureAudio();if(!audioCtx)return;const t=audioCtx.currentTime;
+  // Krátké, tišší cinknutí několika střepů místo hlasitého prasknutí.
+  for(let i=0;i<6;i++){
+    const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.type='sine';
+    o.frequency.value=1250+Math.random()*2600;
+    const start=t+Math.random()*.07;
+    g.gain.setValueAtTime(.0001,start);g.gain.exponentialRampToValueAtTime(.004+Math.random()*.006,start+.008);g.gain.exponentialRampToValueAtTime(.0001,start+.12+Math.random()*.13);
+    o.connect(g).connect(masterGain);o.start(start);o.stop(start+.32);
+  }
+  const n=audioCtx.createBuffer(1,audioCtx.sampleRate*.18,audioCtx.sampleRate),d=n.getChannelData(0);
+  for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,2);
+  const ns=audioCtx.createBufferSource(),ng=audioCtx.createGain(),bp=audioCtx.createBiquadFilter();ns.buffer=n;bp.type='bandpass';bp.frequency.value=1800;bp.Q.value=.7;ng.gain.value=.012;ns.connect(bp).connect(ng).connect(masterGain);ns.start();
+}
+function playSetDown(intensity=.5){ensureAudio();if(!audioCtx)return;const v=.014+Math.min(1,intensity)*.032;tone(105,.08,v,'sine');tone(240,.045,v*.35,'triangle',.01)}
+renderer.xr.addEventListener('sessionstart',()=>{
+  ensureAudio();
+  renderer.shadowMap.enabled=false;
+});
+renderer.xr.addEventListener('sessionend',()=>{
+  renderer.shadowMap.enabled=true;
+});
+window.addEventListener('pointerdown',ensureAudio,{once:true});
+
+scene.add(new THREE.HemisphereLight(0xffe3bd,0x211914,1.15));
+const key=new THREE.SpotLight(0xffc27a,62,17,Math.PI/4,.55,1.4);key.position.set(-2.6,5,2.8);key.target.position.set(0,1,-1);key.castShadow=true;key.shadow.mapSize.set(512,512);scene.add(key,key.target);
+const fillLight=new THREE.PointLight(0xff7c35,17,8,2);fillLight.position.set(3,2.8,-2.6);scene.add(fillLight);
+const signLight=new THREE.SpotLight(0xffc06a,18,7,Math.PI/5,.7,1.4);signLight.position.set(0,3.8,-2.2);signLight.target.position.set(0,2.7,-5.2);scene.add(signLight,signLight.target);
+
+const floorMat=new THREE.MeshStandardMaterial({color:0x433229,roughness:.92});
+const wallMat=new THREE.MeshStandardMaterial({color:0x4a3023,roughness:.88});
+const wood=new THREE.MeshStandardMaterial({color:0x704025,roughness:.46});
+const metal=new THREE.MeshStandardMaterial({color:0xc8ad75,roughness:.2,metalness:.92});
+const darkMetal=new THREE.MeshStandardMaterial({color:0x252321,metalness:.82,roughness:.3});
+const seatMat=new THREE.MeshStandardMaterial({color:0x3b2116,roughness:.75});
+
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(16,16),floorMat);floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor);
+// čtyři stěny; levá stěna má otvor pro dveře na zahrádku
+for(const [g,p] of [
+  [new THREE.BoxGeometry(12,4.4,.18),new THREE.Vector3(0,2.2,-5.5)],
+  [new THREE.BoxGeometry(12,4.4,.18),new THREE.Vector3(0,2.2,5.5)],
+  [new THREE.BoxGeometry(.18,4.4,11),new THREE.Vector3(6,2.2,0)],
+  [new THREE.BoxGeometry(.18,4.4,5.5),new THREE.Vector3(-6,2.2,-2.75)],
+  [new THREE.BoxGeometry(.18,4.4,3.15),new THREE.Vector3(-6,2.2,3.925)],
+  [new THREE.BoxGeometry(.18,1.55,2.35),new THREE.Vector3(-6,3.625,1.15)]
+]){const m=new THREE.Mesh(g,wallMat);m.position.copy(p);m.receiveShadow=true;scene.add(m)}
+const ceiling=new THREE.Mesh(new THREE.PlaneGeometry(12,11),new THREE.MeshStandardMaterial({color:0x261d18,roughness:.95}));ceiling.rotation.x=Math.PI/2;ceiling.position.y=4.4;scene.add(ceiling);
+
+// lustr
+const chandelier=new THREE.Group();chandelier.position.set(0,4.05,1.3);scene.add(chandelier);
+const stem=new THREE.Mesh(new THREE.CylinderGeometry(.025,.025,.6,16),darkMetal);stem.position.y=-.3;chandelier.add(stem);
+const ring=new THREE.Mesh(new THREE.TorusGeometry(.55,.035,12,40),darkMetal);ring.rotation.x=Math.PI/2;ring.position.y=-.62;chandelier.add(ring);
+for(let i=0;i<6;i++){const a=i*Math.PI/3;const bulb=new THREE.Mesh(new THREE.SphereGeometry(.07,16,12),new THREE.MeshStandardMaterial({color:0xffd59a,emissive:0xff9c3a,emissiveIntensity:2}));bulb.position.set(Math.cos(a)*.55,-.62,Math.sin(a)*.55);chandelier.add(bulb);const pl=new THREE.PointLight(0xffb866,3.2,4,2);pl.position.copy(bulb.position);chandelier.add(pl)}
+
+const COUNTER_TOP=1.02;
+const counter=new THREE.Mesh(new THREE.BoxGeometry(4.8,.18,1.14),wood);counter.position.set(0,COUNTER_TOP-.09,0);counter.castShadow=counter.receiveShadow=true;scene.add(counter);
+const front=new THREE.Mesh(new THREE.BoxGeometry(4.8,.95,.16),wood);front.position.set(0,.475,-.49);front.castShadow=true;scene.add(front);
+// odkapová podložka je přímo pod výtokem a sklenicí
+const trayWood=new THREE.MeshStandardMaterial({color:0x6f351c,roughness:.52,metalness:.03});
+const tray=new THREE.Mesh(new THREE.BoxGeometry(.78,.055,.48),trayWood);tray.position.set(-.63,COUNTER_TOP+.105,-.04);tray.castShadow=tray.receiveShadow=true;scene.add(tray);
+const trayInset=new THREE.Mesh(new THREE.BoxGeometry(.64,.012,.34),new THREE.MeshStandardMaterial({color:0x24150e,roughness:.7,metalness:.12}));trayInset.position.set(-.63,COUNTER_TOP+.139,-.04);scene.add(trayInset);
+for(let i=-3;i<=3;i++){const groove=new THREE.Mesh(new THREE.BoxGeometry(.025,.008,.29),new THREE.MeshStandardMaterial({color:0x0d0907,roughness:.85}));groove.position.set(-.63+i*.075,COUNTER_TOP+.148,-.04);scene.add(groove)}
+
+// pípa
+const tower=new THREE.Mesh(new THREE.CylinderGeometry(.13,.16,.9,32),metal);tower.position.set(.05,1.53,-.17);tower.castShadow=true;scene.add(tower);
+const sidePipe=new THREE.Mesh(new THREE.CylinderGeometry(.055,.055,.48,24),metal);sidePipe.rotation.z=Math.PI/2;sidePipe.position.set(-.18,1.78,-.17);scene.add(sidePipe);
+const tapBody=new THREE.Mesh(new THREE.CylinderGeometry(.075,.075,.25,24),metal);tapBody.rotation.z=Math.PI/2;tapBody.position.set(-.43,1.78,-.17);scene.add(tapBody);
+const nozzle=new THREE.Mesh(new THREE.CylinderGeometry(.021,.027,.28,18),metal);nozzle.rotation.z=-.30;nozzle.position.set(-.57,1.75,-.08);scene.add(nozzle);
+const spout=new THREE.Vector3(-.63,1.62,-.04);
+// Proud piva tvoří krátké neprůhledné kapky. Není to průhledná trubice, takže přes něj není vidět obsah sklenice.
+const beerJet=[];
+const beerJetGeo=new THREE.SphereGeometry(.015,10,8);
+const beerJetMat=new THREE.MeshStandardMaterial({color:0xe29a13,roughness:.38,metalness:0,transparent:false,emissive:0x321300,emissiveIntensity:.08});
+for(let i=0;i<24;i++){
+  const p=new THREE.Mesh(beerJetGeo,beerJetMat);p.visible=false;p.scale.set(.78,1.65,.78);scene.add(p);beerJet.push(p);
+}
+function updateBeerStream(){
+  const active=pouring||desktop;
+  let endY=COUNTER_TOP+.158;
+  let streamHitsMug=false;
+  if(active&&mug&&!mugBroken){
+    const m=metrics();
+    if(m.h<.15&&m.v>-.06&&m.v<.65){
+      const mugPos=new THREE.Vector3(),mugQ=new THREE.Quaternion();
+      mug.getWorldPosition(mugPos);mug.getWorldQuaternion(mugQ);
+      const mouth=new THREE.Vector3(0,.305,0).applyQuaternion(mugQ).add(mugPos);
+      // Proud končí těsně pod horním okrajem sklenice. Nikdy se nekreslí skrz pivo ani dnem půllitru.
+      endY=Math.min(spout.y-.035,mouth.y-.014);
+      streamHitsMug=true;
+    }
+  }
+  const length=Math.max(.045,spout.y-endY);
+  for(let i=0;i<beerJet.length;i++){
+    const p=beerJet[i];
+    const t=(i+.5)/beerJet.length;
+    p.visible=active&&(!streamHitsMug||t<.985);
+    if(!p.visible)continue;
+    p.position.set(spout.x+Math.sin(performance.now()*.018+i*1.7)*.0035,spout.y-length*t,spout.z+Math.cos(performance.now()*.015+i)*.0028);
+    const squeeze=.72+.18*Math.sin(i*2.1+performance.now()*.025);p.scale.set(.68*squeeze,1.42,.68*squeeze);
+  }
+}
+
+const armPivot=new THREE.Group();armPivot.position.set(-.43,1.90,-.17);scene.add(armPivot);
+const arm=new THREE.Mesh(new THREE.BoxGeometry(.07,.44,.07),darkMetal);arm.position.y=.22;arm.userData.kind='tap';armPivot.add(arm);
+const handle=new THREE.Mesh(new THREE.CapsuleGeometry(.072,.19,8,16),new THREE.MeshStandardMaterial({color:0x151515,roughness:.35}));handle.position.y=.55;handle.userData.kind='tap';armPivot.add(handle);
+
+// zelený tácek + nápis
+// dřevěný servírovací tácek se zeleným světelným okrajem
+const zone=new THREE.Mesh(new THREE.CylinderGeometry(.34,.34,.045,64),new THREE.MeshStandardMaterial({color:0x8a4a26,roughness:.48,metalness:.02}));
+zone.position.set(1.45,COUNTER_TOP+.115,.05);zone.castShadow=zone.receiveShadow=true;scene.add(zone);
+const zoneRim=new THREE.Mesh(new THREE.TorusGeometry(.315,.018,12,64),new THREE.MeshStandardMaterial({color:0x52ff8a,emissive:0x159447,emissiveIntensity:2.1,roughness:.35}));
+zoneRim.rotation.x=Math.PI/2;zoneRim.position.set(1.45,COUNTER_TOP+.145,.05);scene.add(zoneRim);
+function textSprite(text,color='#fff',bg='rgba(0,0,0,.65)',scale=[1.2,.28]){const c=document.createElement('canvas');c.width=1024;c.height=256;const x=c.getContext('2d');x.fillStyle=bg;x.fillRect(0,0,c.width,c.height);x.fillStyle=color;x.font='bold 96px Arial';x.textAlign='center';x.textBaseline='middle';x.fillText(text,c.width/2,c.height/2);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;const s=new THREE.Sprite(new THREE.SpriteMaterial({map:t,transparent:true}));s.scale.set(scale[0],scale[1],1);return s}
+const beerHere=textSprite('PIVO SEM!','#d8ffe2','rgba(10,60,30,.82)',[1.35,.34]);beerHere.position.set(1.45,1.48,.05);scene.add(beerHere);
+
+// cedule objednávek
+const boardCanvas=document.createElement('canvas');boardCanvas.width=1024;boardCanvas.height=1024;
+const boardTex=new THREE.CanvasTexture(boardCanvas);boardTex.colorSpace=THREE.SRGBColorSpace;
+const board=new THREE.Mesh(new THREE.PlaneGeometry(2.25,2.25),new THREE.MeshStandardMaterial({map:boardTex,roughness:.88}));board.position.set(4.8,2.3,-1.6);board.rotation.y=-Math.PI/2;scene.add(board);
+const boardFrame=new THREE.Mesh(new THREE.BoxGeometry(.12,2.5,2.5),new THREE.MeshStandardMaterial({color:0x4a2513,roughness:.45}));boardFrame.position.set(4.89,2.3,-1.6);scene.add(boardFrame);
+
+// dekorace na zadní stěně
+function makePubSignTexture(){
+  const c=document.createElement('canvas');c.width=1400;c.height=520;
+  const x=c.getContext('2d');
+  const g=x.createLinearGradient(0,0,c.width,c.height);g.addColorStop(0,'#151311');g.addColorStop(1,'#2a211a');
+  x.fillStyle=g;x.fillRect(0,0,c.width,c.height);
+  x.strokeStyle='#d3a45c';x.lineWidth=28;x.strokeRect(22,22,c.width-44,c.height-44);
+  x.strokeStyle='rgba(255,230,170,.35)';x.lineWidth=5;x.strokeRect(52,52,c.width-104,c.height-104);
+  x.shadowColor='rgba(255,187,82,.55)';x.shadowBlur=26;
+  x.fillStyle='#f8e7b5';x.textAlign='center';x.textBaseline='middle';
+  x.font='bold 150px Georgia';x.fillText('VÝČEP VR',c.width/2,220);
+  x.shadowBlur=10;x.font='58px Georgia';x.fillText('ČESKÁ HOSPODA',c.width/2,360);
+  const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=renderer.capabilities.getMaxAnisotropy();return t;
+}
+const signFrame=new THREE.Mesh(new THREE.BoxGeometry(3.75,1.48,.15),new THREE.MeshStandardMaterial({color:0x4a2413,roughness:.34,metalness:.05}));
+signFrame.position.set(0,2.75,-5.34);signFrame.castShadow=true;scene.add(signFrame);
+const sign=new THREE.Mesh(new THREE.PlaneGeometry(3.45,1.18),new THREE.MeshStandardMaterial({map:makePubSignTexture(),roughness:.72,emissive:0x2a1608,emissiveIntensity:.28,side:THREE.DoubleSide,depthWrite:true}));
+sign.position.set(0,2.75,-5.245);sign.renderOrder=2;scene.add(sign);
+
+// stoly a židle v části za hráčem a po stranách, nic za pípou
+function addTableSet(x,z,rot=0){
+  const g=new THREE.Group();g.position.set(x,0,z);g.rotation.y=rot;scene.add(g);
+  const top=new THREE.Mesh(new THREE.CylinderGeometry(.52,.52,.08,32),wood);top.position.y=.78;top.castShadow=true;g.add(top);
+  const leg=new THREE.Mesh(new THREE.CylinderGeometry(.08,.13,.75,20),darkMetal);leg.position.y=.38;g.add(leg);
+  for(let i=0;i<4;i++){const a=i*Math.PI/2;const chair=new THREE.Group();chair.position.set(Math.cos(a)*.92,0,Math.sin(a)*.92);chair.rotation.y=-a+Math.PI/2;g.add(chair);const seat=new THREE.Mesh(new THREE.BoxGeometry(.42,.08,.42),seatMat);seat.position.y=.46;chair.add(seat);const back=new THREE.Mesh(new THREE.BoxGeometry(.42,.55,.08),seatMat);back.position.set(0,.76,.18);chair.add(back);for(const sx of [-.16,.16])for(const sz of [-.16,.16]){const l=new THREE.Mesh(new THREE.BoxGeometry(.045,.46,.045),darkMetal);l.position.set(sx,.23,sz);chair.add(l)}}
+}
+addTableSet(-3.8,2.9,.15);addTableSet(0,3.4,0);addTableSet(3.8,2.9,-.15);addTableSet(-4.2,-3.3,.2);addTableSet(4.1,-3.2,-.2);
+
+// Popelniky na stolech. Jeden obsahuje doutnik s jemnym kourenim.
+const smokeParticles=[];
+let cigarLit=true,cigarEmber=null,cigarTipWorld=new THREE.Vector3(-3.935,.98,2.934);
+const smokeTexture=(()=>{const c=document.createElement('canvas');c.width=c.height=128;const x=c.getContext('2d');const g=x.createRadialGradient(64,64,4,64,64,60);g.addColorStop(0,'rgba(225,225,225,.36)');g.addColorStop(.45,'rgba(190,190,190,.18)');g.addColorStop(1,'rgba(160,160,160,0)');x.fillStyle=g;x.fillRect(0,0,128,128);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t})();
+function addAshtray(x,z,withCigar=false){
+  const g=new THREE.Group();g.position.set(x,.86,z);scene.add(g);
+  const glassMat=new THREE.MeshPhysicalMaterial({color:0xcfd8dc,transmission:.78,transparent:true,opacity:.58,roughness:.16,thickness:.06,ior:1.45});
+  const base=new THREE.Mesh(new THREE.CylinderGeometry(.16,.18,.035,40),glassMat);base.castShadow=true;g.add(base);
+  const rim=new THREE.Mesh(new THREE.TorusGeometry(.15,.022,12,40),glassMat);rim.rotation.x=Math.PI/2;rim.position.y=.026;g.add(rim);
+  for(let i=0;i<4;i++){const a=i*Math.PI/2;const notch=new THREE.Mesh(new THREE.BoxGeometry(.045,.018,.075),glassMat);notch.position.set(Math.cos(a)*.13,.036,Math.sin(a)*.13);notch.rotation.y=-a;g.add(notch)}
+  if(withCigar){
+    const cigarMat=new THREE.MeshStandardMaterial({color:0x5a2b12,roughness:.75});
+    const cigar=new THREE.Mesh(new THREE.CylinderGeometry(.018,.021,.28,18),cigarMat);cigar.rotation.z=Math.PI/2;cigar.rotation.y=.25;cigar.position.set(.02,.075,0);cigar.castShadow=true;g.add(cigar);
+    const ember=new THREE.Mesh(new THREE.SphereGeometry(.021,14,10),new THREE.MeshStandardMaterial({color:0xff7a1a,emissive:0xff3b00,emissiveIntensity:3.3,roughness:.7}));ember.position.set(-.135,.075,.034);g.add(ember);
+    cigarEmber=ember;cigarTipWorld.set(x-.135,.98,z+.034);g.userData.smokeTip=cigarTipWorld;
+  }
+  return g;
+}
+addAshtray(-3.8,2.9,true);
+addAshtray(0,3.4,false);
+addAshtray(3.8,2.9,false);
+addAshtray(-4.2,-3.3,false);
+addAshtray(4.1,-3.2,false);
+let smokeClock=0;
+function spawnSmoke(){
+  if(!cigarLit)return;
+  const mat=new THREE.SpriteMaterial({map:smokeTexture,transparent:true,opacity:.22,depthWrite:false});
+  const p=new THREE.Sprite(mat);p.position.set(-3.935,.98,2.934);p.scale.set(.10,.10,.10);p.userData.life=0;p.userData.maxLife=2.6+Math.random()*1.2;p.userData.phase=Math.random()*Math.PI*2;scene.add(p);smokeParticles.push(p);
+}
+function updateSmoke(dt){
+  if(cigarLit){smokeClock+=dt;if(smokeClock>.18){smokeClock=0;spawnSmoke()}}
+  for(let i=smokeParticles.length-1;i>=0;i--){const p=smokeParticles[i];p.userData.life+=dt;const t=p.userData.life/p.userData.maxLife;p.position.y+=dt*(.13+.08*t);p.position.x+=Math.sin(p.userData.life*2.1+p.userData.phase)*dt*.018;p.position.z+=Math.cos(p.userData.life*1.7+p.userData.phase)*dt*.012;const sc=.10+.20*t;p.scale.set(sc,sc,sc);p.material.opacity=.20*(1-t);if(t>=1){scene.remove(p);p.material.dispose();smokeParticles.splice(i,1)}}
+}
+
+
+// ===== DVEŘE A VENKOVNÍ ZAHRÁDKA =====
+const outdoor=new THREE.Group();scene.add(outdoor);
+let doorOpen=false,doorCooldown=0;
+
+// Dvoukřídlé dveře zasazené přesně do otvoru ve stěně.
+const doorFrameMat=new THREE.MeshStandardMaterial({color:0x6f4326,roughness:.44,metalness:.02});
+const doorWoodMat=new THREE.MeshStandardMaterial({color:0xb97843,roughness:.48,metalness:.01});
+const doorPanelMat=new THREE.MeshStandardMaterial({color:0xd29a61,roughness:.55,metalness:.01});
+const doorDarkMat=new THREE.MeshStandardMaterial({color:0x4c2b18,roughness:.50,metalness:.03});
+const doorGlassMat=new THREE.MeshPhysicalMaterial({
+  color:0xe9f3f5,transmission:.42,transparent:true,opacity:.38,roughness:.12,
+  thickness:.03,ior:1.42,side:THREE.DoubleSide
+});
+
+// rám dveří
+for(const z of [-.10,2.45]){
+  const sideFrame=new THREE.Mesh(new THREE.BoxGeometry(.30,3.02,.20),doorFrameMat);
+  sideFrame.position.set(-5.90,1.51,z);sideFrame.castShadow=true;scene.add(sideFrame);
+}
+const topFrame=new THREE.Mesh(new THREE.BoxGeometry(.30,.22,2.75),doorFrameMat);
+topFrame.position.set(-5.90,2.94,1.175);topFrame.castShadow=true;scene.add(topFrame);
+
+const threshold=new THREE.Mesh(new THREE.BoxGeometry(.34,.09,2.42),darkMetal);
+threshold.position.set(-5.88,.045,1.175);scene.add(threshold);
+
+// levé křídlo
+const leftDoorPivot=new THREE.Group();
+leftDoorPivot.position.set(-5.89,0,0.02);
+scene.add(leftDoorPivot);
+
+const leftDoor=new THREE.Mesh(new THREE.BoxGeometry(.15,2.72,1.13),doorWoodMat);
+leftDoor.position.set(0,1.36,.565);leftDoor.castShadow=leftDoor.receiveShadow=true;leftDoorPivot.add(leftDoor);
+
+// pravé křídlo
+const rightDoorPivot=new THREE.Group();
+rightDoorPivot.position.set(-5.89,0,2.33);
+scene.add(rightDoorPivot);
+
+const rightDoor=new THREE.Mesh(new THREE.BoxGeometry(.15,2.72,1.13),doorWoodMat);
+rightDoor.position.set(0,1.36,-.565);rightDoor.castShadow=rightDoor.receiveShadow=true;rightDoorPivot.add(rightDoor);
+
+// ozdobné panely obou dveří
+function addDoorPanels(parent,dir){
+  const zCenter=dir*.565;
+  for(const y of [.58,1.26,2.00]){
+    const panel=new THREE.Mesh(new THREE.BoxGeometry(.035,.46,.82),doorPanelMat);
+    panel.position.set(-.095,y,zCenter);parent.add(panel);
+
+    const bevel=new THREE.Mesh(new THREE.BoxGeometry(.025,.54,.91),doorDarkMat);
+    bevel.position.set(-.105,y,zCenter);parent.add(bevel);
+    bevel.renderOrder=0;
+  }
+}
+addDoorPanels(leftDoorPivot,1);
+addDoorPanels(rightDoorPivot,-1);
+
+// horní úzká skleněná okénka
+const leftGlass=new THREE.Mesh(new THREE.BoxGeometry(.035,.46,.76),doorGlassMat);
+leftGlass.position.set(-.11,2.46,.565);leftDoorPivot.add(leftGlass);
+const rightGlass=new THREE.Mesh(new THREE.BoxGeometry(.035,.46,.76),doorGlassMat);
+rightGlass.position.set(-.11,2.46,-.565);rightDoorPivot.add(rightGlass);
+
+// dřevěné příčky v okénkách
+for(const [parent,z] of [[leftDoorPivot,.565],[rightDoorPivot,-.565]]){
+  const barV=new THREE.Mesh(new THREE.BoxGeometry(.045,.48,.045),doorDarkMat);
+  barV.position.set(-.125,2.46,z);parent.add(barV);
+  const barH=new THREE.Mesh(new THREE.BoxGeometry(.045,.045,.78),doorDarkMat);
+  barH.position.set(-.125,2.46,z);parent.add(barH);
+}
+
+// kliky a štítky
+const handlePlateMat=new THREE.MeshStandardMaterial({color:0x32241d,metalness:.72,roughness:.27});
+const handleMetalMat=new THREE.MeshStandardMaterial({color:0xb9a071,metalness:.88,roughness:.20});
+
+function addDoorHandle(parent,z,sideSign){
+  // klika z interiéru
+  for(const faceSign of [-1,1]){
+    const x=-.13*faceSign;
+    const plate=new THREE.Mesh(new THREE.BoxGeometry(.025,.30,.10),handlePlateMat);
+    plate.position.set(x,1.28,z);parent.add(plate);
+
+    const stem=new THREE.Mesh(new THREE.CylinderGeometry(.022,.022,.12,16),handleMetalMat);
+    stem.rotation.z=Math.PI/2;stem.position.set(x-.06*faceSign,1.31,z);parent.add(stem);
+
+    const lever=new THREE.Mesh(new THREE.CylinderGeometry(.018,.018,.20,16),handleMetalMat);
+    lever.rotation.x=Math.PI/2;
+    lever.position.set(x-.12*faceSign,1.31,z + .09*sideSign);
+    parent.add(lever);
+
+    const knobCap=new THREE.Mesh(new THREE.SphereGeometry(.025,16,12),handleMetalMat);
+    knobCap.position.set(x-.12*faceSign,1.31,z + .19*sideSign);parent.add(knobCap);
+  }
+}
+addDoorHandle(leftDoorPivot,1.02,-1);
+addDoorHandle(rightDoorPivot,-1.02,1);
+
+// jemné světlo u dveří
+const doorLamp=new THREE.PointLight(0xffc98a,4.2,3.2,2);
+doorLamp.position.set(-5.25,2.25,1.18);scene.add(doorLamp);
+
+function setDoor(open){
+  doorOpen=open;
+  leftDoorPivot.rotation.y=open?-Math.PI*.54:0;
+  rightDoorPivot.rotation.y=open?Math.PI*.54:0;
+}
+
+// terasa nalevo od hospody
+const terraceFloor=new THREE.Mesh(new THREE.BoxGeometry(7.8,.18,7.4),new THREE.MeshStandardMaterial({color:0x9d7652,roughness:.82}));terraceFloor.position.set(-9.9,-.08,1.0);terraceFloor.receiveShadow=true;outdoor.add(terraceFloor);
+// dlaždice
+for(let ix=0;ix<8;ix++)for(let iz=0;iz<8;iz++){const line=new THREE.Mesh(new THREE.BoxGeometry(.018,.006,.88),new THREE.MeshStandardMaterial({color:0x76583f,roughness:.9}));line.position.set(-13.35+ix*.95,.015,-2.25+iz*.92);outdoor.add(line)}
+// zábradlí
+const railMat=new THREE.MeshStandardMaterial({color:0x342b27,metalness:.7,roughness:.32});
+function railSegment(x,z,len,axis='z'){const g=new THREE.Group();g.position.set(x,0,z);outdoor.add(g);for(let i=0;i<=Math.ceil(len/.75);i++){const p=new THREE.Mesh(new THREE.CylinderGeometry(.025,.025,1.05,12),railMat);p.position.set(axis==='z'?0:(i*len/Math.ceil(len/.75)-len/2),.55,axis==='z'?(i*len/Math.ceil(len/.75)-len/2):0);g.add(p)}const top=new THREE.Mesh(new THREE.CylinderGeometry(.035,.035,len,14),railMat);top.position.y=1.05;if(axis==='z')top.rotation.x=Math.PI/2;else top.rotation.z=Math.PI/2;g.add(top)}
+railSegment(-13.75,1.0,6.6,'z');railSegment(-9.9,-2.35,7.7,'x');railSegment(-9.9,4.35,7.7,'x');
+
+// obloha, slunce a mraky
+scene.background=new THREE.Color(0xb9e3ff);
+const skyDome=new THREE.Mesh(new THREE.SphereGeometry(45,32,18),new THREE.MeshBasicMaterial({color:0xb9e3ff,side:THREE.BackSide}));skyDome.position.set(-10,5,1);outdoor.add(skyDome);
+const sun=new THREE.Mesh(new THREE.SphereGeometry(.48,24,16),new THREE.MeshBasicMaterial({color:0xfff0a5}));sun.position.set(-18,12,-12);outdoor.add(sun);
+const sunLight=new THREE.DirectionalLight(0xfff2c2,1.3);sunLight.position.set(-12,14,-8);sunLight.castShadow=false;outdoor.add(sunLight);
+const clouds=[];for(let i=0;i<6;i++){const cg=new THREE.Group();cg.position.set(-18+Math.random()*18,7+Math.random()*3,-10+Math.random()*18);for(let j=0;j<5;j++){const c=new THREE.Mesh(new THREE.SphereGeometry(.55+Math.random()*.45,14,10),new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.82}));c.position.set(j*.45,Math.random()*.25,Math.random()*.3);cg.add(c)}outdoor.add(cg);clouds.push(cg)}
+
+// park, silnice a stromy
+// Silnice vede zleva doprava při pohledu ze dveří: je dlouhá v ose Z a leží až za terasou.
+const road=new THREE.Mesh(new THREE.BoxGeometry(3.2,.06,28),new THREE.MeshStandardMaterial({color:0x303236,roughness:.9}));road.position.set(-16.1,-.03,1);outdoor.add(road);
+for(let i=-11;i<=11;i++){const dash=new THREE.Mesh(new THREE.BoxGeometry(.08,.012,.72),new THREE.MeshBasicMaterial({color:0xf4e6a2}));dash.position.set(-16.1,.01,1+i*1.18);outdoor.add(dash)}
+// Park navazuje až za silnicí.
+const park=new THREE.Mesh(new THREE.BoxGeometry(13,.10,30),new THREE.MeshStandardMaterial({color:0x47783a,roughness:1}));park.position.set(-24.2,-.08,1);outdoor.add(park);
+const trees=[];
+for(let i=0;i<22;i++){const tg=new THREE.Group();tg.position.set(-19-Math.random()*10,0,-11+Math.random()*24);const trunk=new THREE.Mesh(new THREE.CylinderGeometry(.10,.16,1.7,12),new THREE.MeshStandardMaterial({color:0x664025,roughness:1}));trunk.position.y=.85;tg.add(trunk);const crown=new THREE.Mesh(new THREE.SphereGeometry(.65+Math.random()*.45,14,10),new THREE.MeshStandardMaterial({color:[0x3e7d39,0x4f8b3d,0x2f6d35][i%3],roughness:1}));crown.position.y=2.0;tg.add(crown);outdoor.add(tg);trees.push(tg)}
+
+// skleněné stolky a polstrované židle
+const outdoorTables=[];
+function addOutdoorSet(x,z){const g=new THREE.Group();g.position.set(x,0,z);outdoor.add(g);const glassMat=new THREE.MeshPhysicalMaterial({color:0xdcefff,transmission:.72,transparent:true,opacity:.48,roughness:.08,thickness:.04});const top=new THREE.Mesh(new THREE.CylinderGeometry(.58,.58,.045,40),glassMat);top.position.y=.76;g.add(top);const leg=new THREE.Mesh(new THREE.CylinderGeometry(.055,.09,.72,18),railMat);leg.position.y=.37;g.add(leg);for(let i=0;i<3;i++){const a=i*Math.PI*2/3;const ch=new THREE.Group();ch.position.set(Math.cos(a)*1.0,0,Math.sin(a)*1.0);ch.rotation.y=-a+Math.PI/2;g.add(ch);const seat=new THREE.Mesh(new THREE.BoxGeometry(.45,.09,.45),new THREE.MeshStandardMaterial({color:0x704125,roughness:.72}));seat.position.y=.45;ch.add(seat);const cushion=new THREE.Mesh(new THREE.BoxGeometry(.39,.06,.39),new THREE.MeshStandardMaterial({color:0x8b2730,roughness:.85}));cushion.position.y=.52;ch.add(cushion);const back=new THREE.Mesh(new THREE.BoxGeometry(.43,.55,.07),new THREE.MeshStandardMaterial({color:0x704125,roughness:.75}));back.position.set(0,.78,.19);ch.add(back);for(const sx of [-.17,.17])for(const sz of [-.17,.17]){const l=new THREE.Mesh(new THREE.BoxGeometry(.04,.43,.04),new THREE.MeshStandardMaterial({color:0x5a321d,roughness:.8}));l.position.set(sx,.215,sz);ch.add(l)}}outdoorTables.push({group:g,topPos:new THREE.Vector3(x,.78,z)});return g}
+addOutdoorSet(-8.2,-.7);addOutdoorSet(-11.2,-.7);addOutdoorSet(-8.3,2.7);addOutdoorSet(-11.4,2.7);
+
+// host s kšiltovkou – sedí u stolu a reaguje na pivo
+const guest=new THREE.Group();guest.position.set(-11.2,0,-.03);guest.rotation.y=.08;outdoor.add(guest);
+const guestSkin=new THREE.MeshStandardMaterial({color:0xc88f6c,roughness:.78});
+const guestShirt=new THREE.MeshStandardMaterial({color:0x315d78,roughness:.76});
+const guestPants=new THREE.MeshStandardMaterial({color:0x2a3039,roughness:.82});
+const guestEyeMat=new THREE.MeshStandardMaterial({color:0xffffff,roughness:.45});
+const guestPupilMat=new THREE.MeshStandardMaterial({color:0x202124,roughness:.35});
+const guestMouthMat=new THREE.MeshStandardMaterial({color:0x5a211c,roughness:.8});
+
+// židle a sedící postava
+const guestSeat=new THREE.Mesh(new THREE.BoxGeometry(.50,.10,.50),new THREE.MeshStandardMaterial({color:0x734228,roughness:.8}));
+guestSeat.position.set(0,.46,.28);guest.add(guestSeat);
+const guestCushion=new THREE.Mesh(new THREE.BoxGeometry(.44,.07,.44),new THREE.MeshStandardMaterial({color:0x8b2730,roughness:.9}));
+guestCushion.position.set(0,.54,.28);guest.add(guestCushion);
+const guestBack=new THREE.Mesh(new THREE.BoxGeometry(.48,.62,.08),new THREE.MeshStandardMaterial({color:0x734228,roughness:.8}));
+guestBack.position.set(0,.84,.50);guest.add(guestBack);
+
+const guestTorso=new THREE.Mesh(new THREE.CapsuleGeometry(.24,.48,10,20),guestShirt);
+guestTorso.position.set(0,1.00,.20);guestTorso.rotation.x=-.08;guest.add(guestTorso);
+const guestHead=new THREE.Mesh(new THREE.SphereGeometry(.225,28,20),guestSkin);
+guestHead.scale.set(.95,1.05,.92);guestHead.position.set(0,1.58,.10);guest.add(guestHead);
+
+const capMat=new THREE.MeshStandardMaterial({color:0x20242b,roughness:.62});
+const guestCap=new THREE.Mesh(new THREE.SphereGeometry(.235,24,14,0,Math.PI*2,0,Math.PI/2),capMat);
+guestCap.position.set(0,1.76,.10);guest.add(guestCap);
+const guestBrim=new THREE.Mesh(new THREE.BoxGeometry(.36,.025,.19),capMat);
+guestBrim.position.set(0,1.72,-.08);guest.add(guestBrim);
+
+// oči
+const guestEyes=[];
+for(const x of [-.075,.075]){
+  const eye=new THREE.Mesh(new THREE.SphereGeometry(.036,16,12),guestEyeMat);
+  eye.scale.set(1,.72,.45);eye.position.set(x,1.62,-.095);guest.add(eye);
+  const pupil=new THREE.Mesh(new THREE.SphereGeometry(.016,12,10),guestPupilMat);
+  pupil.scale.set(1,.8,.42);pupil.position.set(x,1.62,-.126);guest.add(pupil);
+  guestEyes.push({eye,pupil});
+}
+const guestNose=new THREE.Mesh(new THREE.ConeGeometry(.032,.09,14),guestSkin);
+guestNose.rotation.x=-Math.PI/2;guestNose.position.set(0,1.56,-.128);guest.add(guestNose);
+const guestMouth=new THREE.Mesh(new THREE.TorusGeometry(.052,.008,8,24,Math.PI),guestMouthMat);
+guestMouth.rotation.z=Math.PI;guestMouth.position.set(0,1.48,-.126);guest.add(guestMouth);
+
+// nohy a boty
+for(const x of [-.12,.12]){
+  const thigh=new THREE.Mesh(new THREE.CapsuleGeometry(.075,.36,8,14),guestPants);
+  thigh.rotation.x=Math.PI/2;thigh.position.set(x,.68,.02);guest.add(thigh);
+  const shin=new THREE.Mesh(new THREE.CapsuleGeometry(.065,.32,8,14),guestPants);
+  shin.position.set(x,.38,-.13);guest.add(shin);
+  const shoe=new THREE.Mesh(new THREE.BoxGeometry(.16,.09,.28),new THREE.MeshStandardMaterial({color:0x2b211c,roughness:.8}));
+  shoe.position.set(x,.11,-.23);guest.add(shoe);
+}
+
+// ruce, jedna drží půllitr
+const guestLeftArm=new THREE.Mesh(new THREE.CapsuleGeometry(.055,.40,8,14),guestSkin);
+guestLeftArm.rotation.z=.55;guestLeftArm.rotation.x=.25;guestLeftArm.position.set(-.30,1.06,.02);guest.add(guestLeftArm);
+const guestRightArm=new THREE.Group();guestRightArm.position.set(.28,1.10,.02);guest.add(guestRightArm);
+const guestRightUpper=new THREE.Mesh(new THREE.CapsuleGeometry(.055,.28,8,14),guestSkin);
+guestRightUpper.rotation.z=-.55;guestRightUpper.position.set(.08,-.02,0);guestRightArm.add(guestRightUpper);
+
+const guestMug=new THREE.Group();
+guestMug.position.set(.42,1.04,-.12);
+guest.add(guestMug);
+const gm=new THREE.Mesh(new THREE.CylinderGeometry(.09,.075,.28,28,1,true),new THREE.MeshPhysicalMaterial({color:0xffffff,transmission:.8,transparent:true,opacity:.52,roughness:.06}));
+gm.position.y=.14;guestMug.add(gm);
+const gb=new THREE.Mesh(new THREE.CylinderGeometry(.078,.07,.19,24),new THREE.MeshPhysicalMaterial({color:0xf2a51a,transparent:true,opacity:.94,roughness:.12,metalness:0,transmission:.04,thickness:.05,emissive:0x3a1800,emissiveIntensity:.12,side:THREE.DoubleSide}));
+gb.position.y=.105;guestMug.add(gb);
+const guestBeerTop=new THREE.Mesh(
+  new THREE.CircleGeometry(.077,24),
+  new THREE.MeshPhysicalMaterial({color:0xf2a51a,transparent:true,opacity:.94,roughness:.12,metalness:0,transmission:.04,thickness:.05,emissive:0x3a1800,emissiveIntensity:.12,side:THREE.DoubleSide})
+);
+guestBeerTop.rotation.x=-Math.PI/2;
+guestBeerTop.position.y=.202;
+guestMug.add(guestBeerTop);
+
+const gf=new THREE.Mesh(new THREE.CylinderGeometry(.079,.07,.035,24),new THREE.MeshStandardMaterial({color:0xfff4d6,roughness:.88,emissive:0x2b210f,emissiveIntensity:.08}));
+gf.position.y=.215;guestMug.add(gf);
+
+let guestBeer=1,guestDrinkClock=2+Math.random()*4,guestHappy=0,guestServedLock=false,guestDrinking=0,guestHasMug=true,guestEmptyMugOnTable=false;
+const floatingEffects=[];
+function spawnFloatingEffect(origin,textValue,color,count=3){
+  for(let i=0;i<count;i++){
+    const h=textSprite(textValue,color,'rgba(0,0,0,0)',[.25,.25]);
+    h.position.copy(origin).add(new THREE.Vector3((i-(count-1)/2)*.20,.1+Math.random()*.12,(Math.random()-.5)*.12));
+    h.userData.life=0;h.userData.phase=Math.random()*Math.PI*2;outdoor.add(h);floatingEffects.push(h);
+  }
+}
+function setGuestMood(happy){
+  guestHappy=happy?1:0;
+  // Úsměv má oblouk vzhůru, zamračení oblouk dolů.
+  guestMouth.rotation.z=happy?Math.PI:0;
+  guestMouth.position.y=happy?1.47:1.50;
+  guestEyes.forEach(({eye})=>eye.scale.y=happy?.78:.48);
+}
+function spawnHearts(){spawnFloatingEffect(new THREE.Vector3(-11.2,1.92,-.03),'♥','#ff5577',4)}
+const guestTableMugPos=new THREE.Vector3(-10.88,.82,-.25);
+function putGuestMugOnTable(){
+  guestHasMug=false;
+  guestEmptyMugOnTable=true;
+  guestDrinking=0;
+  guestDrinkClock=9999;
+  guestBeer=0;
+  gb.scale.y=.001;
+  gb.position.y=.01;
+  guestBeerTop.visible=false;
+  gf.visible=false;
+  guestMug.position.set(.32,.79,-.22);
+  guestMug.rotation.set(0,0,0);
+  setGuestMood(false);
+}
+function takeGuestMugToHand(){
+  guestHasMug=true;
+  guestEmptyMugOnTable=false;
+  guestDrinkClock=1.5+Math.random()*2.5;
+  guestMug.position.set(.42,1.04,-.12);
+  guestMug.rotation.set(0,0,0);
+  guestRightArm.rotation.set(0,0,0);
+  setGuestMood(true);
+}
+
+// kočka – oči, čumáček a vousky
+const cat=new THREE.Group();cat.position.set(-9.1,.10,2.9);outdoor.add(cat);
+const catMat=new THREE.MeshStandardMaterial({color:0x9a806b,roughness:.88});
+const catLight=new THREE.MeshStandardMaterial({color:0xcab8a8,roughness:.9});
+const catBody=new THREE.Mesh(new THREE.CapsuleGeometry(.13,.42,10,18),catMat);catBody.rotation.z=Math.PI/2;catBody.position.y=.16;cat.add(catBody);
+const catChest=new THREE.Mesh(new THREE.SphereGeometry(.13,18,14),catLight);catChest.scale.set(.8,1.1,.75);catChest.position.set(-.18,.18,0);cat.add(catChest);
+const catHead=new THREE.Mesh(new THREE.SphereGeometry(.16,22,16),catMat);catHead.position.set(-.30,.24,0);cat.add(catHead);
+for(const z of [-.08,.08]){const ear=new THREE.Mesh(new THREE.ConeGeometry(.06,.13,10),catMat);ear.position.set(-.34,.42,z);ear.rotation.z=.08;cat.add(ear)}
+for(const z of [-.055,.055]){
+  const eyeWhite=new THREE.Mesh(new THREE.SphereGeometry(.032,14,10),new THREE.MeshStandardMaterial({color:0xe8f1d0,roughness:.5}));
+  eyeWhite.scale.set(.55,1,.55);eyeWhite.position.set(-.445,.285,z);cat.add(eyeWhite);
+  const pupil=new THREE.Mesh(new THREE.SphereGeometry(.014,10,8),new THREE.MeshStandardMaterial({color:0x172014,roughness:.4}));
+  pupil.scale.set(.35,1,.4);pupil.position.set(-.466,.286,z);cat.add(pupil);
+}
+const catNose=new THREE.Mesh(new THREE.SphereGeometry(.020,12,10),new THREE.MeshStandardMaterial({color:0xd48b91,roughness:.7}));
+catNose.scale.set(.8,.65,.8);catNose.position.set(-.462,.235,0);cat.add(catNose);
+for(const zSign of [-1,1])for(const yOff of [-.025,.005,.035]){
+  const whisker=new THREE.Mesh(new THREE.CylinderGeometry(.0013,.0013,.22,6),new THREE.MeshBasicMaterial({color:0xf0e5d8}));
+  whisker.rotation.z=Math.PI/2;whisker.rotation.y=zSign*.13;whisker.position.set(-.49,.23+yOff,zSign*.055);cat.add(whisker);
+}
+const tail=new THREE.Mesh(new THREE.TorusGeometry(.24,.025,10,28,Math.PI*1.25),catMat);tail.rotation.y=Math.PI/2;tail.position.set(.30,.20,0);cat.add(tail);
+let catStartle=0,catHome=cat.position.clone(),catAngry=0;
+
+// vrána – žlutý zobák a vykulené oči
+const crow=new THREE.Group();crow.position.set(-13.68,1.25,2.6);crow.rotation.y=Math.PI;outdoor.add(crow);
+const crowMat=new THREE.MeshStandardMaterial({color:0x10131a,roughness:.48,metalness:.08});
+const crowWingMat=new THREE.MeshStandardMaterial({color:0x222b39,roughness:.52,metalness:.05});
+const crowBody=new THREE.Mesh(new THREE.SphereGeometry(.17,20,14),crowMat);crowBody.scale.set(1.05,.86,.72);crow.add(crowBody);
+for(const z of [-.13,.13]){const wing=new THREE.Mesh(new THREE.SphereGeometry(.13,16,12),crowWingMat);wing.scale.set(.95,.45,.35);wing.position.set(.01,0,z);crow.add(wing)}
+const crowHead=new THREE.Mesh(new THREE.SphereGeometry(.115,18,12),crowMat);crowHead.position.set(-.19,.12,0);crow.add(crowHead);
+const beak=new THREE.Mesh(new THREE.ConeGeometry(.045,.15,10),new THREE.MeshStandardMaterial({color:0xf1b51e,roughness:.65}));
+beak.rotation.z=Math.PI/2;beak.position.set(-.33,.10,0);crow.add(beak);
+for(const z of [-.052,.052]){
+  const eye=new THREE.Mesh(new THREE.SphereGeometry(.035,14,10),new THREE.MeshStandardMaterial({color:0xffffff,roughness:.4}));
+  eye.position.set(-.245,.165,z);crow.add(eye);
+  const pupil=new THREE.Mesh(new THREE.SphereGeometry(.014,10,8),new THREE.MeshStandardMaterial({color:0x111111}));
+  pupil.position.set(-.272,.165,z);crow.add(pupil);
+}
+let crowFlying=false,crowAngry=0,crowTarget=null;
+
+// méně padajícího listí
+// padající listí
+const leaves=[];let leafClock=0;
+const MAX_LEAVES=26;
+function spawnLeaf(){
+  // Staré listy se odstraňují, aby se scéna po delší době nezpomalovala.
+  while(leaves.length>=MAX_LEAVES){
+    const old=leaves.shift();
+    if(old.userData.onHand)releaseLeafFromHand(old);
+    outdoor.remove(old);
+    old.geometry?.dispose?.();
+    old.material?.dispose?.();
+  }
+  const leaf=new THREE.Mesh(
+    new THREE.PlaneGeometry(.12,.07),
+    new THREE.MeshStandardMaterial({
+      color:[0xd18b31,0xb85a2a,0xe0ad42][Math.floor(Math.random()*3)],
+      side:THREE.DoubleSide,roughness:1
+    })
+  );
+  leaf.position.set(-7-Math.random()*6,4+Math.random()*2,-2+Math.random()*6);
+  leaf.rotation.set(Math.random()*3,Math.random()*3,Math.random()*3);
+  leaf.userData.v=.25+Math.random()*.35;
+  leaf.userData.vel=new THREE.Vector3((Math.random()-.5)*.08,-leaf.userData.v,(Math.random()-.5)*.08);
+  leaf.userData.angular=new THREE.Vector3(
+    (Math.random()-.5)*2.2,
+    (Math.random()-.5)*2.2,
+    (Math.random()-.5)*2.2
+  );
+  leaf.userData.onTable=false;
+  leaf.userData.onHand=false;
+  leaf.userData.hand=null;
+  leaf.userData.restTime=0;
+  leaf.userData.lastHandPos=new THREE.Vector3();
+  leaf.userData.age=0;
+  leaf.userData.maxAge=32+Math.random()*18;
+  outdoor.add(leaf);
+  leaves.push(leaf);
+}
+
+// Jemné Perseidy – malá meteorická sprška jednou za 20–30 sekund.
+const perseidMeteors=[];
+let perseidClock=20+Math.random()*10;
+let perseidBurstRemaining=0;
+let perseidBurstTimer=0;
+
+const perseidGlowTex=(()=>{
+  const c=document.createElement('canvas');
+  c.width=c.height=128;
+  const x=c.getContext('2d');
+  const g=x.createRadialGradient(64,64,1,64,64,62);
+  g.addColorStop(0,'rgba(255,255,255,1)');
+  g.addColorStop(.22,'rgba(220,240,255,.92)');
+  g.addColorStop(1,'rgba(170,215,255,0)');
+  x.fillStyle=g;
+  x.fillRect(0,0,128,128);
+  const t=new THREE.CanvasTexture(c);
+  t.colorSpace=THREE.SRGBColorSpace;
+  return t;
+})();
+
+function spawnPerseidMeteor(){
+  const g=new THREE.Group();
+
+  const headMat=new THREE.SpriteMaterial({
+    map:perseidGlowTex,
+    transparent:true,
+    opacity:.82,
+    depthWrite:false,
+    blending:THREE.AdditiveBlending
+  });
+  const head=new THREE.Sprite(headMat);
+  head.scale.set(.20,.20,.20);
+  g.add(head);
+
+  const trailMat=new THREE.MeshBasicMaterial({
+    color:0xe8f6ff,
+    transparent:true,
+    opacity:.42,
+    depthWrite:false,
+    blending:THREE.AdditiveBlending
+  });
+  const trail=new THREE.Mesh(
+    new THREE.CylinderGeometry(.006,.020,1.35,7),
+    trailMat
+  );
+  trail.rotation.z=Math.PI/2+.70;
+  trail.position.set(.46,-.40,0);
+  g.add(trail);
+
+  g.position.set(
+    -16+Math.random()*14,
+    9.8+Math.random()*3.6,
+    -14+Math.random()*18
+  );
+
+  const speed=5.2+Math.random()*2.2;
+  g.userData.life=0;
+  g.userData.maxLife=.9+Math.random()*.45;
+  g.userData.velocity=new THREE.Vector3(
+    speed,
+    -speed*.72,
+    .5+Math.random()*1.6
+  );
+
+  outdoor.add(g);
+  perseidMeteors.push(g);
+}
+
+function beginPerseidBurst(){
+  perseidBurstRemaining=2+Math.floor(Math.random()*3);
+  perseidBurstTimer=0;
+}
+
+function updatePerseids(dt){
+  perseidClock-=dt;
+  if(perseidClock<=0){
+    beginPerseidBurst();
+    perseidClock=20+Math.random()*10;
+  }
+
+  if(perseidBurstRemaining>0){
+    perseidBurstTimer-=dt;
+    if(perseidBurstTimer<=0){
+      spawnPerseidMeteor();
+      perseidBurstRemaining--;
+      perseidBurstTimer=.28+Math.random()*.42;
+    }
+  }
+
+  for(let i=perseidMeteors.length-1;i>=0;i--){
+    const s=perseidMeteors[i];
+    s.userData.life+=dt;
+    s.position.addScaledVector(s.userData.velocity,dt);
+
+    const t=s.userData.life/s.userData.maxLife;
+    const fade=t<.22?t/.22:Math.max(0,1-(t-.22)/.78);
+
+    for(const child of s.children){
+      if(child.material)child.material.opacity*=.90;
+    }
+    if(s.children[0]?.material)s.children[0].material.opacity=.82*fade;
+    if(s.children[1]?.material)s.children[1].material.opacity=.42*fade;
+
+    if(t>=1){
+      outdoor.remove(s);
+      s.traverse(o=>o.material?.dispose?.());
+      perseidMeteors.splice(i,1);
+    }
+  }
+}
+
+// doprava
+const vehicles=[];let vehicleClock=2;
+const MAX_VEHICLES=8;
+function spawnVehicle(){
+  if(vehicles.length>=MAX_VEHICLES)return;
+  const type=Math.random();const g=new THREE.Group();const color=new THREE.Color().setHSL(Math.random(),.65,.48);if(type<.68){const base=new THREE.Mesh(new THREE.BoxGeometry(type<.2?1.6:1.15,.36,.62),new THREE.MeshStandardMaterial({color,roughness:.45,metalness:.15}));base.position.y=.33;g.add(base);const cab=new THREE.Mesh(new THREE.BoxGeometry(.62,.30,.54),new THREE.MeshStandardMaterial({color:color.clone().offsetHSL(0,0,.08),roughness:.4}));cab.position.set(type<.2?-.42:0,.62,0);g.add(cab);for(const x of [-.38,.38])for(const z of [-.33,.33]){const w=new THREE.Mesh(new THREE.CylinderGeometry(.10,.10,.08,14),darkMetal);w.rotation.x=Math.PI/2;w.position.set(x,.18,z);g.add(w)}}else if(type<.84){const frame=new THREE.Mesh(new THREE.BoxGeometry(.75,.06,.12),new THREE.MeshStandardMaterial({color}));frame.position.y=.45;g.add(frame);for(const x of [-.28,.28]){const w=new THREE.Mesh(new THREE.TorusGeometry(.16,.022,8,18),darkMetal);w.rotation.y=Math.PI/2;w.position.set(x,.25,0);g.add(w)}const rider=new THREE.Mesh(new THREE.CapsuleGeometry(.07,.25,6,10),guestShirt);rider.position.set(0,.75,0);g.add(rider)}else{const base=new THREE.Mesh(new THREE.BoxGeometry(.75,.16,.28),new THREE.MeshStandardMaterial({color}));base.position.y=.35;g.add(base);for(const x of [-.27,.27]){const w=new THREE.Mesh(new THREE.TorusGeometry(.13,.025,8,18),darkMetal);w.rotation.y=Math.PI/2;w.position.set(x,.20,0);g.add(w)}const rider=new THREE.Mesh(new THREE.CapsuleGeometry(.08,.3,6,10),new THREE.MeshStandardMaterial({color:0x333333}));rider.position.y=.67;g.add(rider)}// Vozidla jedou po silnici vodorovně zleva doprava (v ose Z).
+const dir=Math.random()<.5?1:-1;g.position.set(-16.1,.02,dir>0?-13:15);g.rotation.y=dir>0?Math.PI/2:-Math.PI/2;g.userData.speed=(2.5+Math.random()*3.5)*dir;outdoor.add(g);vehicles.push(g)}
+
+function nearestHandTo(obj){let best=null,dist=99;for(const c of controllers){const p=handPos(c),q=new THREE.Vector3();obj.getWorldPosition(q);const d=p.distanceTo(q);if(d<dist){dist=d;best=c}}return{c:best,d:dist}}
+function triggerWorldInteractions(){
+  if(doorCooldown>0)return;
+  for(const c of controllers){if(!c.userData.trigger)continue;
+    const hp=handPos(c);
+    const dp=new THREE.Vector3(-5.82,1.35,1.18);if(hp.distanceTo(dp)<.78){setDoor(!doorOpen);doorCooldown=.55;return}
+    const catWorld=cat.position.clone().add(new THREE.Vector3(-.1,.25,0));
+    if(hp.distanceTo(catWorld)<.38&&catStartle<=0){
+      catStartle=1.15;spawnFloatingEffect(cat.position.clone().add(new THREE.Vector3(0,.65,0)),'♥','#ff6688',3);return;
+    }
+    const crowWorld=crow.position.clone().add(new THREE.Vector3(0,.12,0));
+    if(!crowFlying&&hp.distanceTo(crowWorld)<.36){
+      spawnFloatingEffect(crow.position.clone().add(new THREE.Vector3(0,.48,0)),'♥','#ff6688',3);
+      doorCooldown=.35;return;
+    }
+    for(const leaf of leaves){
+      if(leaf.userData.onTable&&hp.distanceTo(leaf.position)<.38){
+        leaf.userData.swept=true;
+        leaf.userData.drift=(Math.random()-.5)*1.2;
+      }
+    }
+  }
+}
+
+function handSurfaceInfo(c){
+  const grip=c.userData.gripSpace||c;
+  const pos=new THREE.Vector3();
+  const q=new THREE.Quaternion();
+  grip.getWorldPosition(pos);
+  grip.getWorldQuaternion(q);
+
+  // Přibližná plocha dlaně podle orientace ovladače/ruky.
+  const up=new THREE.Vector3(0,1,0).applyQuaternion(q).normalize();
+  const forward=new THREE.Vector3(0,0,-1).applyQuaternion(q).normalize();
+  const right=new THREE.Vector3(1,0,0).applyQuaternion(q).normalize();
+
+  return {c,grip,pos,q,up,forward,right};
+}
+
+function attachLeafToHand(leaf,info){
+  if(leaf.userData.onHand)return;
+  info.grip.attach(leaf);
+  leaf.position.set(
+    (Math.random()-.5)*.045,
+    .018+Math.random()*.015,
+    -.045+(Math.random()-.5)*.035
+  );
+  leaf.rotation.set(
+    -.10+(Math.random()-.5)*.18,
+    Math.random()*Math.PI*2,
+    (Math.random()-.5)*.20
+  );
+  leaf.userData.onHand=true;
+  leaf.userData.hand=info.c;
+  leaf.userData.restTime=0;
+  leaf.userData.lastHandPos.copy(info.pos);
+  leaf.userData.vel.set(0,0,0);
+}
+
+function releaseLeafFromHand(leaf,extraVelocity=null){
+  if(!leaf.userData.onHand)return;
+  const hand=leaf.userData.hand;
+  outdoor.attach(leaf);
+
+  let v=new THREE.Vector3();
+  if(hand?.userData?.lastVelocity)v.copy(hand.userData.lastVelocity).multiplyScalar(.75);
+  if(extraVelocity)v.add(extraVelocity);
+
+  leaf.userData.vel.copy(v);
+  leaf.userData.vel.y+=.10;
+  leaf.userData.angular.set(
+    (Math.random()-.5)*4,
+    (Math.random()-.5)*4,
+    (Math.random()-.5)*4
+  );
+  leaf.userData.onHand=false;
+  leaf.userData.hand=null;
+  leaf.userData.restTime=0;
+}
+
+function updateLeafHandPhysics(leaf,dt){
+  const infos=controllers.map(handSurfaceInfo);
+
+  if(leaf.userData.onHand){
+    const info=infos.find(i=>i.c===leaf.userData.hand);
+    if(!info){releaseLeafFromHand(leaf);return}
+
+    const handSpeed=(info.c.userData.lastVelocity||new THREE.Vector3()).length();
+    const palmUp=info.up.y;
+
+    // List drží na relativně rovné dlani. Při prudkém pohybu nebo naklonění spadne.
+    if(palmUp<.22||handSpeed>1.65){
+      const slip=info.forward.clone().multiplyScalar(.18);
+      slip.y-=.08;
+      releaseLeafFromHand(leaf,slip);
+      return;
+    }
+
+    leaf.userData.restTime+=dt;
+    // Jemné mikropohyby, aby list nepůsobil přilepeně.
+    leaf.rotation.z+=Math.sin(performance.now()*.004+leaf.id)*dt*.18;
+    leaf.position.y=.018+Math.sin(performance.now()*.003+leaf.id)*.0025;
+    return;
+  }
+
+  // Kontakt listu s rukou: zachytí se na horní straně dlaně, pokud se list pohybuje pomalu.
+  const worldPos=new THREE.Vector3();
+  leaf.getWorldPosition(worldPos);
+
+  for(const info of infos){
+    const rel=worldPos.clone().sub(info.pos);
+    const normalDist=rel.dot(info.up);
+    const lateral=rel.clone().sub(info.up.clone().multiplyScalar(normalDist));
+
+    if(
+      Math.abs(normalDist)<.065 &&
+      lateral.length()<.105 &&
+      info.up.y>.28 &&
+      leaf.userData.vel.length()<1.35
+    ){
+      attachLeafToHand(leaf,info);
+      return;
+    }
+  }
+}
+
+function updateOutdoor(dt){
+  doorCooldown=Math.max(0,doorCooldown-dt);triggerWorldInteractions();
+  const tm=performance.now()*.001;
+  for(let i=0;i<trees.length;i++)trees[i].rotation.z=Math.sin(tm*.8+i)*.025;
+  for(let i=0;i<clouds.length;i++){clouds[i].position.x+=dt*.08;if(clouds[i].position.x>5)clouds[i].position.x=-22}
+
+  vehicleClock-=dt;if(vehicleClock<=0){spawnVehicle();vehicleClock=2.5+Math.random()*6}
+  for(let i=vehicles.length-1;i>=0;i--){vehicles[i].position.z+=vehicles[i].userData.speed*dt;if(Math.abs(vehicles[i].position.z)>16){outdoor.remove(vehicles[i]);vehicles.splice(i,1)}}
+
+  if(guestHasMug&&guestBeer>.001){
+    setGuestMood(true);
+    if(guestDrinking>0){
+      guestDrinking-=dt;
+      const phase=Math.max(0,1-Math.abs(guestDrinking-.55)/.55);
+      // Horní okraj půllitru míří přímo ke rtům. Kladná rotace Z sklápí hrdlo doleva k obličeji.
+      const eased=phase*phase*(3-2*phase);
+      guestMug.rotation.z=1.28*eased;
+      guestMug.rotation.x=-.08*eased;
+      guestMug.rotation.y=.05*eased;
+      guestMug.position.x=THREE.MathUtils.lerp(.42,.10,eased);
+      guestMug.position.y=THREE.MathUtils.lerp(1.04,1.22,eased);
+      guestMug.position.z=THREE.MathUtils.lerp(-.12,-.145,eased);
+      guestRightArm.rotation.z=.62*eased;
+      guestRightArm.rotation.x=-.16*eased;
+
+      if(guestDrinking<=0){
+        guestMug.rotation.set(0,0,0);
+        guestMug.position.set(.42,1.04,-.12);
+        guestRightArm.rotation.set(0,0,0);
+        if(guestBeer<=.001)putGuestMugOnTable();
+      }
+    }else{
+      guestMug.rotation.z=THREE.MathUtils.lerp(guestMug.rotation.z,0,.20);
+      guestMug.rotation.x=THREE.MathUtils.lerp(guestMug.rotation.x,0,.20);
+      guestMug.rotation.y=THREE.MathUtils.lerp(guestMug.rotation.y,0,.20);
+      guestMug.position.x=THREE.MathUtils.lerp(guestMug.position.x,.42,.20);
+      guestMug.position.y=THREE.MathUtils.lerp(guestMug.position.y,1.04,.20);
+      guestMug.position.z=THREE.MathUtils.lerp(guestMug.position.z,-.12,.20);
+      guestRightArm.rotation.z=THREE.MathUtils.lerp(guestRightArm.rotation.z,0,.20);
+      guestRightArm.rotation.x=THREE.MathUtils.lerp(guestRightArm.rotation.x,0,.20);
+
+      guestDrinkClock-=dt;
+      if(guestDrinkClock<=0){
+        guestDrinkClock=2.8+Math.random()*4.6;
+        guestDrinking=1.10;
+
+        // Každý lok skutečně ubere pivo a sníží hladinu.
+        guestBeer=Math.max(0,guestBeer-(.13+Math.random()*.10));
+        const visibleBeer=Math.max(.001,guestBeer);
+        gb.scale.y=visibleBeer;
+        gb.position.y=.01+.095*visibleBeer;
+        guestBeerTop.visible=guestBeer>.01;
+        guestBeerTop.position.y=.01+.19*visibleBeer;
+        gf.visible=guestBeer>.045;
+        gf.position.y=.02+.19*visibleBeer;
+
+        if(guestBeer<=.001){
+          // Po posledním loku sklenici odloží až po dokončení animace.
+          setTimeout(()=>{
+            if(guestBeer<=.001&&guestHasMug)putGuestMugOnTable();
+          },1050);
+        }
+      }
+    }
+  }else if(guestEmptyMugOnTable){
+    // Prázdný půllitr zůstane na stole a host je pořád zamračený.
+    guestDrinking=0;
+    guestMug.position.lerp(new THREE.Vector3(.32,.79,-.22),.22);
+    guestMug.rotation.z=THREE.MathUtils.lerp(guestMug.rotation.z,0,.22);
+    setGuestMood(false);
+  }
+
+  // Čerstvé pivo položené před hosta na stůl.
+  if(mug&&!heldController&&!mugBroken&&!guestServedLock){
+    const mp=new THREE.Vector3();mug.getWorldPosition(mp);
+    if(mp.distanceTo(guestTableMugPos)<.58&&fill>180){
+      guestServedLock=true;
+
+      // Host dostane plnou sklenici se stejnou barvou piva jako u výčepu.
+      guestBeer=1;
+      gb.scale.y=1;
+      gb.position.y=.105;
+      guestBeerTop.visible=true;
+      guestBeerTop.position.y=.202;
+      gf.visible=true;
+      gf.position.y=.215;
+
+      takeGuestMugToHand();
+      spawnHearts();
+
+      // Přinesený půllitr se předá hostovi a hráči vznikne nový.
+      fill=0;
+      foam=0;
+      updateUI();
+      setTimeout(()=>{
+        guestServedLock=false;
+        createMug();
+      },900);
+    }
+  }
+
+  for(let i=floatingEffects.length-1;i>=0;i--){
+    const h=floatingEffects[i];h.userData.life+=dt;h.position.y+=dt*.25;
+    h.position.x+=Math.sin(h.userData.life*3+h.userData.phase)*dt*.08;
+    h.material.opacity=Math.max(0,1-h.userData.life/3);
+    if(h.userData.life>3){outdoor.remove(h);floatingEffects.splice(i,1)}
+  }
+
+  if(catStartle>0){
+    catStartle-=dt;cat.rotation.z=Math.sin(catStartle*25)*.12;
+    cat.position.x=catHome.x-Math.sin((1.15-catStartle)*Math.PI)*.42;
+    if(catStartle<=0){cat.position.copy(catHome);cat.rotation.z=0}
+  }
+  if(catAngry>0){catAngry-=dt;cat.scale.y=1.0+.22*Math.sin(catAngry*16);if(catAngry<=0)cat.scale.set(1,1,1)}
+
+  leafClock-=dt;
+  if(leafClock<=0){spawnLeaf();leafClock=1.8+Math.random()*2.7}
+  for(let i=leaves.length-1;i>=0;i--){
+    const l=leaves[i];
+    l.userData.age=(l.userData.age||0)+dt;
+    if(l.userData.age>(l.userData.maxAge||45)&&!l.userData.onHand){
+      l.material.transparent=true;
+      l.material.opacity=Math.max(0,(l.material.opacity??1)-dt*1.5);
+      if(l.material.opacity<=0){
+        outdoor.remove(l);
+        l.geometry?.dispose?.();
+        l.material?.dispose?.();
+        leaves.splice(i,1);
+        continue;
+      }
+    }
+
+    updateLeafHandPhysics(l,dt);
+    if(l.userData.onHand)continue;
+
+    if(!l.userData.onTable){
+      // Lehká fyzika listu: gravitace, odpor vzduchu a boční unášení.
+      l.userData.vel.y-=1.15*dt;
+      l.userData.vel.x+=Math.sin(tm*1.7+i*.8)*dt*.10;
+      l.userData.vel.z+=Math.cos(tm*1.4+i*.6)*dt*.07;
+      l.userData.vel.multiplyScalar(Math.pow(.50,dt));
+      l.position.addScaledVector(l.userData.vel,dt);
+
+      l.rotation.x+=l.userData.angular.x*dt;
+      l.rotation.y+=l.userData.angular.y*dt;
+      l.rotation.z+=l.userData.angular.z*dt;
+      l.userData.angular.multiplyScalar(Math.pow(.72,dt));
+
+      let landed=false;
+      if(l.position.y<.84){
+        for(const t of outdoorTables){
+          if(Math.hypot(l.position.x-t.topPos.x,l.position.z-t.topPos.z)<.53){
+            l.position.y=.81;
+            l.userData.onTable=true;
+            l.userData.vel.set(0,0,0);
+            landed=true;
+            break;
+          }
+        }
+      }
+      if(!landed&&l.position.y<.04){
+        l.position.y=.02;
+        l.userData.onTable=true;
+        l.userData.ground=true;
+        l.userData.vel.set(0,0,0);
+      }
+    }else if(l.userData.swept){
+      l.userData.onTable=false;
+      l.userData.swept=false;
+      l.userData.vel.set(l.userData.drift||0,.18,(Math.random()-.5)*.25);
+      l.userData.angular.set((Math.random()-.5)*5,(Math.random()-.5)*5,(Math.random()-.5)*5);
+    }
+  }
+
+  if(mug&&!heldController&&!mugBroken&&!crowFlying){
+    const mp=new THREE.Vector3();mug.getWorldPosition(mp);
+    if(mp.distanceTo(crow.position)<.35&&mugVelocity.length()>.8){crowFlying=true;crow.userData.fly=0;crowTarget=new THREE.Vector3(-13.45,1.25,1.75)}
+  }
+  if(crowFlying){
+    crow.userData.fly+=dt;
+    const target=crowTarget||new THREE.Vector3(-13.45,1.25,1.75);
+    crow.position.lerp(target,Math.min(1,dt*2.4));crow.position.y+=Math.sin(crow.userData.fly*18)*.008;
+    crow.rotation.z=Math.sin(tm*18)*.30;
+    if(crow.position.distanceTo(target)<.08){crowFlying=false;crow.position.copy(target);crow.rotation.z=0}
+  }
+  if(crowAngry>0)crowAngry-=dt;
+}
+
+
+let mug,liquid,foamTop,heldController=null,pouring=false,desktop=false,fill=0,foam=0,waste=0,totalScore=0,served=0,mugBroken=false;
+let mugVelocity=new THREE.Vector3(),mugAngularVelocity=new THREE.Vector3(),landingSoundReady=true;
+const ui={score:document.querySelector('#score'),served:document.querySelector('#served'),fill:document.querySelector('#fill'),foam:document.querySelector('#foam'),waste:document.querySelector('#waste'),msg:document.querySelector('#msg'),order:document.querySelector('#order')};
+const orders=[{name:'hladinka',ml:500,foamMin:18,foamMax:32},{name:'šnyt',ml:300,foamMin:35,foamMax:55},{name:'mlíko',ml:240,foamMin:70,foamMax:95},{name:'čochtan',ml:480,foamMin:2,foamMax:12}];
+let order=orders[0],lastResult=null,servingLock=false;
+
+// mokrá skvrna a kapky při přelití piva
+const overflowDrops=[];
+let overflowRivulets=[];
+let overflowVisualTimer=0;
+const overflowDropGeo=new THREE.SphereGeometry(.012,8,8);
+const overflowDropMat=new THREE.MeshStandardMaterial({color:0xd88913,transparent:true,opacity:.88,roughness:.25});
+const puddle=new THREE.Mesh(new THREE.CircleGeometry(.12,40),new THREE.MeshPhysicalMaterial({color:0x8f4f0b,transparent:true,opacity:0,roughness:.16,metalness:.05,clearcoat:1,clearcoatRoughness:.08}));
+puddle.rotation.x=-Math.PI/2;puddle.position.set(spout.x,COUNTER_TOP+.012,spout.z);puddle.scale.set(.25,.25,.25);scene.add(puddle);
+let puddleAmount=0;
+function spawnOverflowDrop(origin){
+  const d=new THREE.Mesh(overflowDropGeo,overflowDropMat);d.position.copy(origin);d.position.x+=(Math.random()-.5)*.06;d.position.z+=(Math.random()-.5)*.06;
+  d.userData.v=new THREE.Vector3((Math.random()-.5)*.08,-.35-Math.random()*.2,(Math.random()-.5)*.08);scene.add(d);overflowDrops.push(d);
+}
+function addPuddle(amount){puddleAmount=Math.min(1,puddleAmount+amount/220);puddle.material.opacity=.18+.48*puddleAmount;const sc=.35+1.8*puddleAmount;puddle.scale.set(sc,sc,sc)}
+function updateOverflow(dt){
+  for(let i=overflowDrops.length-1;i>=0;i--){const d=overflowDrops[i];d.userData.v.y-=5.5*dt;d.position.addScaledVector(d.userData.v,dt);if(d.position.y<=COUNTER_TOP+.025){addPuddle(2);scene.remove(d);overflowDrops.splice(i,1)}}
+  overflowVisualTimer=Math.max(0,overflowVisualTimer-dt);
+  const fade=THREE.MathUtils.clamp(overflowVisualTimer/.22,0,1);
+  for(const r of overflowRivulets){
+    r.visible=fade>0.01;
+    r.material.opacity=.25+.65*fade;
+    r.scale.y=THREE.MathUtils.lerp(.25,1.15,fade);
+  }
+}
+function showOverflowRivulets(intensity=1){
+  overflowVisualTimer=.24;
+  const k=THREE.MathUtils.clamp(intensity,0,1);
+  for(let i=0;i<overflowRivulets.length;i++){
+    const r=overflowRivulets[i];
+    r.visible=true;
+    r.scale.set(.65+.35*k,.45+.75*k,.65+.35*k);
+  }
+}
+
+
+
+// Kapky vylévaného piva a mokré skvrny na podlaze, stolech a židlích.
+const pouredDrops=[];
+const pouredDropGeo=new THREE.SphereGeometry(.010,8,8);
+const pouredDropMat=new THREE.MeshStandardMaterial({color:0xe6a11d,roughness:.25,transparent:true,opacity:.92});
+const wetSpots=[];
+const tableSurfaces=[
+ {x:-3.8,z:2.9,r:.54,y:.83},{x:0,z:3.4,r:.54,y:.83},{x:3.8,z:2.9,r:.54,y:.83},{x:-4.2,z:-3.3,r:.54,y:.83},{x:4.1,z:-3.2,r:.54,y:.83}
+];
+const chairSurfaces=[];
+for(const t of tableSurfaces){for(let i=0;i<4;i++){const a=i*Math.PI/2;chairSurfaces.push({x:t.x+Math.cos(a)*.92,z:t.z+Math.sin(a)*.92,r:.30,y:.52})}}
+function addWetSpot(x,y,z,maxScale=.18){
+ const m=new THREE.Mesh(new THREE.CircleGeometry(.10,24),new THREE.MeshPhysicalMaterial({color:0x9a5a12,transparent:true,opacity:.32,roughness:.12,clearcoat:1,clearcoatRoughness:.08,depthWrite:false}));
+ m.rotation.x=-Math.PI/2;m.position.set(x,y+.004,z);m.scale.set(.15,.15,.15);m.userData.maxScale=maxScale;scene.add(m);wetSpots.push(m);
+ if(wetSpots.length>32){
+   const old=wetSpots.shift();
+   scene.remove(old);
+   old.geometry?.dispose?.();
+   old.material?.dispose?.();
+ }
+}
+function extinguishCigar(){
+ if(!cigarLit)return;cigarLit=false;
+ if(cigarEmber){cigarEmber.material.emissiveIntensity=0;cigarEmber.material.color.setHex(0x2b211a)}
+ for(const p of smokeParticles){scene.remove(p);p.material.dispose()}smokeParticles.length=0;
+ ui.msg.textContent='Doutník zhasl.';
+}
+function spawnPouredDrop(origin,dir){
+ const d=new THREE.Mesh(pouredDropGeo,pouredDropMat);d.position.copy(origin);d.position.x+=(Math.random()-.5)*.045;d.position.z+=(Math.random()-.5)*.045;
+ d.userData.v=dir.clone().multiplyScalar(.18+Math.random()*.12);d.userData.v.y-=.18+Math.random()*.10;d.userData.life=2.5;scene.add(d);pouredDrops.push(d);
+}
+function updatePouredDrops(dt){
+ for(let i=pouredDrops.length-1;i>=0;i--){const d=pouredDrops[i];d.userData.v.y-=5.5*dt;d.position.addScaledVector(d.userData.v,dt);d.userData.life-=dt;
+   let hit=null;
+   if(d.position.y<=.025)hit={y:.02,type:'floor'};
+   if(!hit&&Math.abs(d.position.x)<2.4&&d.position.z>-.57&&d.position.z<.57&&d.position.y<=COUNTER_TOP+.02)hit={y:COUNTER_TOP+.02,type:'counter'};
+   if(!hit){for(const t of tableSurfaces){if(d.position.y<=t.y&&Math.hypot(d.position.x-t.x,d.position.z-t.z)<t.r){hit={y:t.y,type:'table'};break}}}
+   if(!hit){for(const c of chairSurfaces){if(d.position.y<=c.y&&Math.hypot(d.position.x-c.x,d.position.z-c.z)<c.r){hit={y:c.y,type:'chair'};break}}}
+   if(d.position.distanceTo(cigarTipWorld)<.13)extinguishCigar();
+   const catHit=cat.position.clone().add(new THREE.Vector3(-.1,.25,0));
+   if(d.position.distanceTo(catHit)<.28&&catAngry<=0){
+     catAngry=2.2;spawnFloatingEffect(cat.position.clone().add(new THREE.Vector3(0,.65,0)),'😠','#ff7043',3);
+   }
+   if(d.position.distanceTo(crow.position)<.25&&crowAngry<=0){
+     crowAngry=2.2;spawnFloatingEffect(crow.position.clone().add(new THREE.Vector3(0,.45,0)),'😠','#ff7043',3);
+     crowFlying=true;crow.userData.fly=0;crowTarget=new THREE.Vector3(-13.45,1.25,1.65);
+   }
+   if(hit||d.userData.life<=0){if(hit&&Math.random()<.28)addWetSpot(d.position.x,hit.y,d.position.z,hit.type==='floor'?.24:.14);scene.remove(d);pouredDrops.splice(i,1)}
+ }
+}
+
+function chooseOrder(){order=served>1?orders[Math.floor(Math.random()*orders.length)]:orders[Math.min(served,orders.length-1)];ui.order.textContent=`Další objednávka: ${order.name} ${order.ml} ml`;drawBoard()}
+function drawBoard(){
+ const x=boardCanvas.getContext('2d');x.fillStyle='#151b16';x.fillRect(0,0,1024,1024);x.strokeStyle='#a8783f';x.lineWidth=28;x.strokeRect(22,22,980,980);x.textAlign='center';
+ x.fillStyle='#f5e7bd';x.font='bold 68px Georgia';x.fillText('DALŠÍ OBJEDNÁVKA',512,105);x.font='bold 86px Arial';x.fillText(order.name.toUpperCase(),512,205);x.font='64px Arial';x.fillText(`${order.ml} ml`,512,285);
+ x.strokeStyle='rgba(255,255,255,.25)';x.lineWidth=5;x.beginPath();x.moveTo(90,350);x.lineTo(934,350);x.stroke();
+ x.fillStyle='#f5e7bd';x.font='bold 58px Georgia';x.fillText('POSLEDNÍ OBJEDNÁVKA',512,430);
+ if(lastResult){x.fillStyle=lastResult.color;x.font='bold 74px Arial';x.fillText(`${lastResult.name.toUpperCase()} • ${lastResult.ml} ml`,512,530);x.font='bold 118px Arial';x.fillText(`${lastResult.percent} %`,512,665);x.font='bold 72px Arial';x.fillText(`+ ${lastResult.points} b`,512,750)} else {x.fillStyle='#aaa';x.font='50px Arial';x.fillText('zatím žádná',512,555)}
+ x.strokeStyle='rgba(255,255,255,.25)';x.beginPath();x.moveTo(90,805);x.lineTo(934,805);x.stroke();x.fillStyle='#ffd978';x.font='bold 74px Arial';x.fillText(`SCORE: ${totalScore} b`,512,915);boardTex.needsUpdate=true;
+}
+function updateUI(){const r=Math.min(fill/500,1),h=Math.max(.004,.275*r);liquid.scale.y=h/.01;liquid.position.y=.015+h/2;foamTop.visible=fill>20&&foam>1;foamTop.scale.y=(.012+.05*foam/100)/.012;foamTop.position.y=Math.min(.305,.02+h+.02);ui.fill.textContent=Math.round(fill);ui.foam.textContent=Math.round(foam);ui.waste.textContent=Math.round(waste);ui.score.textContent=totalScore;ui.served.textContent=served}
+function createMug(){if(mug)scene.remove(mug);mugBroken=false;servingLock=false;landingSoundReady=true;mugVelocity.set(0,0,0);mugAngularVelocity.set(0,0,0);mug=new THREE.Group();mug.userData.kind='mug';const glassMat=new THREE.MeshPhysicalMaterial({color:0xffffff,transmission:.95,transparent:true,opacity:.48,roughness:.04,thickness:.018,ior:1.45});const glass=new THREE.Mesh(new THREE.CylinderGeometry(.105,.088,.32,40,1,true),glassMat);glass.position.y=.16;mug.add(glass);const bottom=new THREE.Mesh(new THREE.CylinderGeometry(.09,.09,.018,40),glassMat);bottom.position.y=.01;mug.add(bottom);const handleCurve=new THREE.CatmullRomCurve3([new THREE.Vector3(.10,.25,0),new THREE.Vector3(.19,.25,0),new THREE.Vector3(.21,.11,0),new THREE.Vector3(.10,.08,0)]);mug.add(new THREE.Mesh(new THREE.TubeGeometry(handleCurve,20,.017,10,false),glassMat));liquid=new THREE.Mesh(new THREE.CylinderGeometry(.09,.078,.01,36),new THREE.MeshPhysicalMaterial({color:0xf2a51a,transparent:true,opacity:.94,roughness:.12,metalness:0,transmission:.04,thickness:.05,emissive:0x3a1800,emissiveIntensity:.12}));liquid.position.y=.02;mug.add(liquid);foamTop=new THREE.Mesh(new THREE.CylinderGeometry(.091,.08,.012,36),new THREE.MeshStandardMaterial({color:0xfff4d6,roughness:.88,emissive:0x2b210f,emissiveIntensity:.08}));foamTop.visible=false;mug.add(foamTop);
+  overflowRivulets=[];
+  const rivuletMat=new THREE.MeshPhysicalMaterial({color:0xe79a16,transparent:true,opacity:.86,roughness:.18,transmission:.03,thickness:.02});
+  const rivuletAngles=[-.72,-.22,.28,.78];
+  for(let i=0;i<rivuletAngles.length;i++){
+    const a=rivuletAngles[i];
+    const r=new THREE.Mesh(new THREE.CapsuleGeometry(.006,.105,5,8),rivuletMat.clone());
+    r.position.set(Math.cos(a)*.092,.245,Math.sin(a)*.092);
+    r.rotation.z=.05*Math.sin(a);r.rotation.x=.04*Math.cos(a);
+    r.visible=false;r.scale.set(.8,.3,.8);mug.add(r);overflowRivulets.push(r);
+  }
+  const overflowFoam=new THREE.Mesh(new THREE.TorusGeometry(.091,.009,8,40),new THREE.MeshStandardMaterial({color:0xfff2d0,roughness:.9,transparent:true,opacity:.88}));
+  overflowFoam.rotation.x=Math.PI/2;overflowFoam.position.y=.306;overflowFoam.visible=false;overflowFoam.userData.isOverflowFoam=true;mug.add(overflowFoam);overflowRivulets.push(overflowFoam);
+  mug.position.set(spout.x,COUNTER_TOP+.158,spout.z);mug.rotation.set(0,0,0);mug.traverse(o=>{if(o.isMesh)o.userData.root=mug});scene.add(mug);fill=0;foam=0;heldController=null;updateUI()}
+function isOnZone(){const p=new THREE.Vector3();mug.getWorldPosition(p);return Math.hypot(p.x-zone.position.x,p.z-zone.position.z)<.30&&Math.abs(p.y-(COUNTER_TOP+.156))<.20}
+function gradeBeer(){if(servingLock||!isOnZone()||fill<40)return;servingLock=true;const volScore=Math.max(0,100-Math.abs(fill-order.ml)/Math.max(order.ml,1)*100);const foamCenter=(order.foamMin+order.foamMax)/2;const foamRange=Math.max(8,(order.foamMax-order.foamMin)/2);const foamScore=Math.max(0,100-Math.abs(foam-foamCenter)/foamRange*50);const percent=Math.round(THREE.MathUtils.clamp(volScore*.7+foamScore*.3,0,100));const points=percent*10;totalScore+=points;served++;const color=percent<50?'#ff5a5a':percent<75?'#ffe066':'#65f58a';lastResult={name:order.name,ml:Math.round(fill),percent,points,color};ui.msg.textContent=`${order.name}: ${percent} %, +${points} bodů`;chooseOrder();updateUI();drawBoard();setTimeout(createMug,1000)}
+function shatter(){if(mugBroken)return;mugBroken=true;playGlassBreak();totalScore=Math.max(0,totalScore-500);waste+=fill;fill=0;foam=0;updateUI();drawBoard();const p=new THREE.Vector3();mug.getWorldPosition(p);scene.remove(mug);for(let i=0;i<14;i++){const s=new THREE.Mesh(new THREE.TetrahedronGeometry(.025+Math.random()*.04),new THREE.MeshPhysicalMaterial({color:0xffffff,transmission:.75,transparent:true,opacity:.55,roughness:.1}));s.position.copy(p);s.position.x+=(Math.random()-.5)*.22;s.position.z+=(Math.random()-.5)*.22;s.position.y=.03;scene.add(s);setTimeout(()=>scene.remove(s),5000)}ui.msg.textContent='Rozbitý půllitr: -500 bodů';setTimeout(createMug,900)}
+function mugPhysics(dt){
+ if(!mug||heldController||mugBroken)return;
+ const previousY=mug.position.y;
+ mugVelocity.y-=9.81*dt;
+ mug.position.addScaledVector(mugVelocity,dt);
+ mug.rotation.x+=mugAngularVelocity.x*dt;
+ mug.rotation.y+=mugAngularVelocity.y*dt;
+ mug.rotation.z+=mugAngularVelocity.z*dt;
+ mugAngularVelocity.multiplyScalar(Math.pow(.35,dt));
+
+ const surface=landingSurface(mug.position,previousY);
+ if(surface){
+   const impactSpeed=Math.max(0,-mugVelocity.y);
+   const tilt=mugTiltDegrees();
+   // Pád přibližně z výšky ruky sklenici rozbije. Nízké položení přežije.
+   const hardImpact=impactSpeed>2.55;
+   const badAngle=tilt>58&&impactSpeed>1.35;
+   if(hardImpact||badAngle){shatter();return}
+
+   if(landingSoundReady&&impactSpeed>.12){
+     playSetDown(Math.min(1,impactSpeed/2));
+     landingSoundReady=false;setTimeout(()=>landingSoundReady=true,250);
+   }
+   mug.position.y=surface.y+.006;
+   mugVelocity.y=0;
+   mugVelocity.x*=surface.type==='ground'?.52:.66;
+   mugVelocity.z*=surface.type==='ground'?.52:.66;
+   mugAngularVelocity.multiplyScalar(.35);
+   // Při opatrném položení se půllitr ustálí dnem na ploše.
+   if(impactSpeed<1.45||tilt<32){
+     mug.rotation.x=THREE.MathUtils.lerp(mug.rotation.x,0,.82);
+     mug.rotation.z=THREE.MathUtils.lerp(mug.rotation.z,0,.82);
+   }
+ }
+
+ // Pevné stěny a zábradlí sklenici odrazí; ve vzduchu se nikdy sama nezastaví.
+ const p=mug.position;
+ if(p.x>5.72){p.x=5.72;mugVelocity.x=-Math.abs(mugVelocity.x)*.35}
+ if(p.z>5.22){p.z=5.22;mugVelocity.z=-Math.abs(mugVelocity.z)*.35}
+ if(p.z<-5.22){p.z=-5.22;mugVelocity.z=Math.abs(mugVelocity.z)*.35}
+ if(p.x<-13.48){p.x=-13.48;mugVelocity.x=Math.abs(mugVelocity.x)*.35}
+}
+function spill(dt){
+ if(!mug||fill<=0||mugBroken){setLoopSound(spillGain,0);return}
+ const q=new THREE.Quaternion();mug.getWorldQuaternion(q);
+ const up=new THREE.Vector3(0,1,0).applyQuaternion(q);
+ const tilt=THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(up.y,-1,1)));
+ if(tilt>62){
+  ensureAudio();setLoopSound(spillGain,.028);
+  const rate=THREE.MathUtils.lerp(70,430,THREE.MathUtils.clamp((tilt-62)/100,0,1));
+  const amount=Math.min(fill,rate*dt);fill-=amount;waste+=amount;
+  const p=new THREE.Vector3();mug.getWorldPosition(p);
+  const mouth=new THREE.Vector3(0,.31,0).applyQuaternion(q).add(p);
+  const downSide=new THREE.Vector3(0,1,0).applyQuaternion(q).multiplyScalar(-1);downSide.y-=.15;downSide.normalize();
+  const count=Math.max(1,Math.ceil(amount/3.5));for(let i=0;i<count;i++)spawnPouredDrop(mouth,downSide);
+  updateUI();
+ }else setLoopSound(spillGain,0)
+}
+
+
+function metrics(){
+ const p=new THREE.Vector3(),q=new THREE.Quaternion();
+ mug.getWorldPosition(p);mug.getWorldQuaternion(q);
+ const up=new THREE.Vector3(0,1,0).applyQuaternion(q);
+ const tilt=THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(up.y,-1,1)));
+ const mouth=new THREE.Vector3(0,.31,0).applyQuaternion(q).add(p);
+ return{tilt,h:Math.hypot(mouth.x-spout.x,mouth.z-spout.z),v:spout.y-mouth.y,mouth};
+}
+
+function stepBeer(dt){
+ const active=pouring||desktop;
+ setLoopSound(pourGain,active?.028:0);
+ armPivot.rotation.x=THREE.MathUtils.lerp(armPivot.rotation.x,active?.55:0,.22);
+ if(active&&mug&&!mugBroken){
+  const m=metrics();
+  if(m.h<.15&&m.v>-.06&&m.v<.65){
+   const incoming=185*dt;
+   const room=Math.max(0,500-fill);
+   const accepted=Math.min(room,incoming);
+   const overflow=incoming-accepted;
+   fill+=accepted;
+   const good=m.tilt>=28&&m.tilt<=55;
+   foam=Math.min(100,foam+((Math.max(0,m.v-.08)*2)+(good?.15:.72))*17*dt);
+   if(overflow>0){
+    waste+=overflow;
+    foam=Math.min(100,foam+overflow*.18);
+    const count=Math.max(2,Math.ceil(overflow/2.2));
+    for(let i=0;i<count;i++)spawnOverflowDrop(m.mouth);
+    showOverflowRivulets(Math.min(1,overflow/5));
+    addPuddle(overflow);
+   }
+  }else{
+   waste+=150*dt;
+  }
+  updateUI();
+ }
+ foam=Math.max(0,foam-dt*.35);
+}
+
+function createHand(side){
+ const hand=new THREE.Group();
+ const skin=new THREE.MeshStandardMaterial({color:0xd8a487,roughness:.88,metalness:0});
+ const skinDark=new THREE.MeshStandardMaterial({color:0xc58e70,roughness:.92,metalness:0});
+ const nailMat=new THREE.MeshStandardMaterial({color:0xe9b8aa,roughness:.95,transparent:true,opacity:.42,depthWrite:false,side:THREE.DoubleSide});
+
+ // Hřbet ruky směřuje vzhůru (+Y), prsty dopředu (-Z). Žádné silné válce.
+ const palm=new THREE.Mesh(new THREE.SphereGeometry(.052,28,20),skin);
+ palm.scale.set(.88,.25,1.30);palm.position.set(0,-.002,-.050);hand.add(palm);
+ const palmBase=new THREE.Mesh(new THREE.SphereGeometry(.046,26,18),skin);
+ palmBase.scale.set(.82,.23,.92);palmBase.position.set(0,-.004,.012);hand.add(palmBase);
+
+ // Užší, lehce kuželovité zápěstí.
+ const wrist=new THREE.Mesh(new THREE.CylinderGeometry(.030,.037,.105,24),skin);
+ wrist.rotation.x=Math.PI/2;wrist.position.set(0,-.003,.090);hand.add(wrist);
+
+ // Jemné naznačení šlach na hřbetu ruky.
+ for(let i=0;i<4;i++){
+   const tendon=new THREE.Mesh(new THREE.CapsuleGeometry(.0015,.050,4,7),skinDark);
+   tendon.rotation.x=Math.PI/2;tendon.position.set((i-1.5)*.017,.014,-.060);tendon.scale.set(1,.25,1);hand.add(tendon);
+ }
+
+ hand.userData.fingers=[];
+ // Z pohledu hráče: prsty jsou přirozeně rozevřené a palec je na správné straně.
+ const xs=[-.033,-.011,.012,.034];
+ const lens=[.048,.061,.057,.047];
+ const radii=[.0068,.0075,.0072,.0065];
+ const spreads=[-.14,-.035,.035,.14];
+ for(let i=0;i<4;i++){
+   const fg=new THREE.Group();fg.position.set(xs[i],.001,-.094);fg.rotation.y=spreads[i];hand.add(fg);
+   const l=lens[i],rad=radii[i];
+   const proximal=new THREE.Mesh(new THREE.CapsuleGeometry(rad,l*.56,8,14),skin);
+   proximal.rotation.x=Math.PI/2;proximal.position.z=-l*.28;fg.add(proximal);
+   const knuckle=new THREE.Mesh(new THREE.SphereGeometry(rad*1.08,14,10),skinDark);
+   knuckle.scale.set(1,.42,1);knuckle.position.set(0,.003,-l*.56);fg.add(knuckle);
+   const joint=new THREE.Group();joint.position.z=-l*.56;fg.add(joint);
+   const distal=new THREE.Mesh(new THREE.CapsuleGeometry(rad*.86,l*.42,8,14),skin);
+   distal.rotation.x=Math.PI/2;distal.position.z=-l*.21;joint.add(distal);
+   // Nehet je jen jemná plošná stopa na hřbetní straně prstu.
+   const nail=new THREE.Mesh(new THREE.PlaneGeometry(rad*1.15,l*.17),nailMat);
+   nail.position.set(0,rad*.88,-l*.39);nail.rotation.x=-Math.PI/2;nail.renderOrder=4;joint.add(nail);
+   hand.userData.fingers.push({fg,joint});
+ }
+
+ // Palce jsou z pohledu hráče nahoře a na anatomicky správné straně.
+ const thumbSign=side==='left'?1:-1;
+ const thumbRoot=new THREE.Group();
+ thumbRoot.position.set(.047*thumbSign,-.002,-.028);
+ thumbRoot.rotation.z=-.72*thumbSign;
+ thumbRoot.rotation.y=-.22*thumbSign;
+ thumbRoot.rotation.x=.08;
+ hand.add(thumbRoot);
+ const thumbA=new THREE.Mesh(new THREE.CapsuleGeometry(.0082,.039,8,14),skin);
+ thumbA.rotation.x=Math.PI/2;thumbA.position.z=-.021;thumbRoot.add(thumbA);
+ const thumbJoint=new THREE.Group();thumbJoint.position.z=-.042;thumbRoot.add(thumbJoint);
+ const thumbB=new THREE.Mesh(new THREE.CapsuleGeometry(.0072,.030,8,14),skin);
+ thumbB.rotation.x=Math.PI/2;thumbB.position.z=-.017;thumbJoint.add(thumbB);
+ const thumbNail=new THREE.Mesh(new THREE.PlaneGeometry(.0085,.012),nailMat);
+ thumbNail.position.set(0,.007,-.030);thumbNail.rotation.x=-Math.PI/2;thumbJoint.add(thumbNail);
+ hand.userData.thumbRoot=thumbRoot;hand.userData.thumbJoint=thumbJoint;
+
+ // Otevřená základní poloha, hřbet ruky vzhůru. Pravá ruka je zrcadlově správně.
+ hand.userData.fingers.forEach((f,i)=>{f.fg.rotation.x=.02;f.joint.rotation.x=.01});
+ hand.rotation.set(0,0,0);
+ hand.position.set(0,-.018,-.015);
+ hand.scale.setScalar(1.02);
+ hand.userData.side=side;
+ return hand;
+}
+function installControllerHand(c,g,side){
+ if(c.userData.hand)g.remove(c.userData.hand);
+ c.userData.handedness=side;
+ const h=createHand(side);g.add(h);c.userData.hand=h;
+}
+
+const controllers=[];
+function buildController(i){const c=renderer.xr.getController(i),g=renderer.xr.getControllerGrip(i);c.userData.index=i;c.userData.squeeze=false;c.userData.trigger=false;c.userData.gripSpace=g;const fallback=i===0?'left':'right';installControllerHand(c,g,fallback);c.addEventListener('connected',e=>{const side=e.data?.handedness;if(side==='left'||side==='right')installControllerHand(c,g,side)});c.addEventListener('squeezestart',()=>onGripStart(c));c.addEventListener('squeezeend',()=>onGripEnd(c));c.addEventListener('selectstart',()=>c.userData.trigger=true);c.addEventListener('selectend',()=>c.userData.trigger=false);rig.add(c);rig.add(g);controllers.push(c)}
+buildController(0);buildController(1);
+function handPos(c){const p=new THREE.Vector3();(c.userData.gripSpace||c).getWorldPosition(p);return p}
+function near(c,obj,r=.25){const p=handPos(c),q=new THREE.Vector3();obj.getWorldPosition(q);return p.distanceTo(q)<r}
+function onGripStart(c){c.userData.squeeze=true;if(!heldController&&!mugBroken&&near(c,mug,.34)){c.userData.gripSpace.attach(mug);
+  // Snap pose: dlaň je těsně u ouška, prsty procházejí otvorem a půllitr zůstává rovně.
+  // Levá ruka drží ouško z pravé strany půllitru; pravá je přesné zrcadlo.
+  // Ouško je přímo sevřené v pěsti. Tělo půllitru je vedle ruky a sklenice je při grabu rovně.
+  if(c.userData.handedness==='left'){
+    mug.position.set(.155,-.105,-.018);
+    mug.rotation.set(0,Math.PI,0);
+  }else{
+    mug.position.set(-.155,-.105,-.018);
+    mug.rotation.set(0,0,0);
+  }
+  heldController=c;c.userData.grab='mug';mugVelocity.set(0,0,0);mugAngularVelocity.set(0,0,0)
+}}
+function onGripEnd(c){c.userData.squeeze=false;if(c.userData.grab==='mug'){scene.attach(mug);heldController=null;mugVelocity.copy(c.userData.lastVelocity||new THREE.Vector3());const speed=mugVelocity.length();if(speed<.22)mugAngularVelocity.set(0,0,0);else mugAngularVelocity.set((Math.random()-.5)*.7,(Math.random()-.5)*.7,(Math.random()-.5)*.7)}c.userData.grab=null}
+function updateTap(){pouring=false;for(const c of controllers)if(c.userData.trigger&&(near(c,handle,.32)||near(c,arm,.32))){pouring=true;break}}
+function animateHands(){for(const c of controllers){const h=c.userData.hand;if(!h)continue;const grip=c.userData.squeeze?1:0;h.userData.fingers.forEach((f,i)=>{const target=grip?-1.22:(c.userData.trigger&&i===1?-.55:.08);f.fg.rotation.x=THREE.MathUtils.lerp(f.fg.rotation.x,target,.3);f.joint.rotation.x=THREE.MathUtils.lerp(f.joint.rotation.x,grip?-1.35:.03,.3)});h.userData.thumbRoot.rotation.x=THREE.MathUtils.lerp(h.userData.thumbRoot.rotation.x,grip?-.95:0,.3)}}
+function getSrc(handedness){const s=renderer.xr.getSession();if(!s)return null;return[...s.inputSources].find(x=>x.gamepad&&x.handedness===handedness)||null}
+function getStick(src){if(!src?.gamepad)return{x:0,y:0};const a=src.gamepad.axes||[];for(const [ix,iy] of [[2,3],[0,1]])if(Number.isFinite(a[ix])&&Number.isFinite(a[iy]))return{x:a[ix]||0,y:a[iy]||0};return{x:0,y:0}}
+
+
+// Jednoduché kolizní objemy pro hráče a půllitr.
+const objectColliders=[
+  {x:0,z:0,r:2.72,type:'bar'},
+  ...tableSurfaces.map(t=>({x:t.x,z:t.z,r:.43,type:'table'})),
+  ...outdoorTables.map(t=>({x:t.topPos.x,z:t.topPos.z,r:.49,type:'outdoorTable'})),
+  {x:-11.2,z:-.03,r:.48,type:'guest'},
+  {x:-9.1,z:2.9,r:.32,type:'cat'}
+];
+function playerBlockedAt(next){
+  if(Math.abs(next.x)<2.62&&next.z<.72&&next.z>-.82)return true;
+  const leftWallBlocked=next.x<-5.48&&next.x>-6.25&&!(next.z>.02&&next.z<2.34&&doorOpen);
+  if(leftWallBlocked)return true;
+  for(const c of objectColliders){
+    if(c.type==='bar')continue;
+    const padding=(c.type==='table'||c.type==='outdoorTable')?.20:.28;
+    if(Math.hypot(next.x-c.x,next.z-c.z)<c.r+padding)return true;
+  }
+  // zábradlí terasy
+  if(next.x<-13.40&&next.x>-14.05&&next.z>-2.35&&next.z<4.35)return true;
+  if(next.x<-6.2&&next.x>-13.75&&(Math.abs(next.z+2.35)<.28||Math.abs(next.z-4.35)<.28))return true;
+  return false;
+}
+// Povrchy, na které lze půllitr skutečně položit.
+// Hodnota y je výška horní plochy; půllitr má počátek u svého dna.
+const outdoorChairSurfaces=[];
+for(const t of outdoorTables){
+  for(let i=0;i<3;i++){
+    const a=i*Math.PI*2/3;
+    outdoorChairSurfaces.push({x:t.topPos.x+Math.cos(a)*1.0,z:t.topPos.z+Math.sin(a)*1.0,r:.28,y:.56,type:'outdoorChair'});
+  }
+}
+const mugSurfaces=[
+  {shape:'rect',x:0,z:0,hx:2.40,hz:.57,y:COUNTER_TOP+.01,type:'counter'},
+  {shape:'rect',x:tray.position.x,z:tray.position.z,hx:.39,hz:.24,y:COUNTER_TOP+.158,type:'dripTray'},
+  {shape:'rect',x:zone.position.x,z:zone.position.z,hx:.39,hz:.24,y:COUNTER_TOP+.15,type:'tray'},
+  ...tableSurfaces.map(t=>({shape:'circle',x:t.x,z:t.z,r:t.r,y:t.y+.01,type:'table'})),
+  ...chairSurfaces.map(t=>({shape:'circle',x:t.x,z:t.z,r:t.r,y:t.y+.01,type:'chair'})),
+  ...outdoorTables.map(t=>({shape:'circle',x:t.topPos.x,z:t.topPos.z,r:.58,y:.79,type:'outdoorTable'})),
+  ...outdoorChairSurfaces.map(t=>({shape:'circle',...t})),
+  {shape:'ground',y:.015,type:'ground'}
+];
+function surfaceContains(s,p){
+  if(s.shape==='ground')return true;
+  if(s.shape==='rect')return Math.abs(p.x-s.x)<=s.hx&&Math.abs(p.z-s.z)<=s.hz;
+  return Math.hypot(p.x-s.x,p.z-s.z)<=s.r;
+}
+function highestSurfaceAt(p,maxY=Infinity){
+  let best=null;
+  for(const s of mugSurfaces){
+    if(s.y<=maxY&&surfaceContains(s,p)&&(!best||s.y>best.y))best=s;
+  }
+  return best;
+}
+function landingSurface(p,previousY){
+  let best=null;
+  for(const s of mugSurfaces){
+    if(!surfaceContains(s,p))continue;
+    // Zachytit pouze průchod shora dolů, ne teleportovat sklenici zespodu na desku.
+    if(previousY>=s.y-.012&&p.y<=s.y+.008&&(!best||s.y>best.y))best=s;
+  }
+  return best;
+}
+function mugTiltDegrees(){
+  const q=new THREE.Quaternion();mug.getWorldQuaternion(q);
+  const up=new THREE.Vector3(0,1,0).applyQuaternion(q);
+  return THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(up.y,-1,1)));
+}
+function heldMugCollision(){
+  if(!heldController||!mug||mugBroken)return;
+  const p=new THREE.Vector3();mug.getWorldPosition(p);
+  const s=highestSurfaceAt(p,p.y+.045);
+  if(s&&p.y<=s.y+.035){
+    scene.attach(mug);
+    heldController.userData.grab=null;
+    heldController=null;
+    mug.position.y=s.y+.006;
+    mug.rotation.x=0;mug.rotation.z=0;
+    mugVelocity.set(0,.03,0);
+    mugAngularVelocity.set(0,0,0);
+    playSetDown(.35);
+  }
+}
+
+// Desktopové ovládání: WASD / šipky, tažení myší pro rozhlížení a kolečko pro chůzi.
+// Nepoužívá Pointer Lock, takže kliknutí nezpůsobí chybu prohlížeče.
+const desktopKeys=new Set();
+let desktopYaw=0,desktopPitch=0;
+let mouseDragging=false,lastMouseX=0,lastMouseY=0;
+let mouseWalkImpulse=0;
+addEventListener('keydown',e=>{
+  desktopKeys.add(e.code);
+  if(['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','KeyQ','KeyE'].includes(e.code))e.preventDefault();
+});
+addEventListener('keyup',e=>desktopKeys.delete(e.code));
+renderer.domElement.addEventListener('pointerdown',e=>{
+  if(renderer.xr.isPresenting)return;
+  mouseDragging=true;
+  lastMouseX=e.clientX;lastMouseY=e.clientY;
+  renderer.domElement.setPointerCapture?.(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+  if(renderer.xr.isPresenting||!mouseDragging)return;
+  const dx=e.clientX-lastMouseX,dy=e.clientY-lastMouseY;
+  lastMouseX=e.clientX;lastMouseY=e.clientY;
+  desktopYaw-=dx*.0042;
+  desktopPitch-=dy*.0036;
+  desktopPitch=THREE.MathUtils.clamp(desktopPitch,-1.15,1.15);
+});
+function stopMouseDrag(e){
+  mouseDragging=false;
+  if(e?.pointerId!==undefined)renderer.domElement.releasePointerCapture?.(e.pointerId);
+}
+renderer.domElement.addEventListener('pointerup',stopMouseDrag);
+renderer.domElement.addEventListener('pointercancel',stopMouseDrag);
+renderer.domElement.addEventListener('pointerleave',e=>{if(e.buttons===0)stopMouseDrag(e)});
+renderer.domElement.addEventListener('contextmenu',e=>e.preventDefault());
+renderer.domElement.addEventListener('wheel',e=>{
+  if(renderer.xr.isPresenting)return;
+  e.preventDefault();
+  mouseWalkImpulse+=THREE.MathUtils.clamp(-e.deltaY*.0025,-1.2,1.2);
+},{passive:false});
+function desktopLocomotion(dt){
+  if(renderer.xr.isPresenting)return;
+  camera.rotation.order='YXZ';
+  camera.rotation.y=desktopYaw;
+  camera.rotation.x=desktopPitch;
+  const keyboardForward=(desktopKeys.has('KeyW')||desktopKeys.has('ArrowUp')?1:0)-(desktopKeys.has('KeyS')||desktopKeys.has('ArrowDown')?1:0);
+  const forwardInput=keyboardForward+mouseWalkImpulse;
+  mouseWalkImpulse*=Math.pow(.055,dt);
+  const sideInput=(desktopKeys.has('KeyD')||desktopKeys.has('ArrowRight')?1:0)-(desktopKeys.has('KeyA')||desktopKeys.has('ArrowLeft')?1:0);
+  const turnInput=(desktopKeys.has('KeyE')?1:0)-(desktopKeys.has('KeyQ')?1:0);
+  desktopYaw-=turnInput*1.9*dt;
+  if(!forwardInput&&!sideInput)return;
+  const f=new THREE.Vector3(-Math.sin(desktopYaw),0,-Math.cos(desktopYaw));
+  const side=new THREE.Vector3(Math.cos(desktopYaw),0,-Math.sin(desktopYaw));
+  const delta=f.multiplyScalar(forwardInput*2.35*dt).add(side.multiplyScalar(sideInput*2.35*dt));
+  if(delta.lengthSq()>(2.35*dt)*(2.35*dt))delta.setLength(2.35*dt);
+  const next=rig.position.clone().add(delta);
+  next.x=THREE.MathUtils.clamp(next.x,-5.4,5.4);
+  next.z=THREE.MathUtils.clamp(next.z,-4.9,4.9);
+  if(!playerBlockedAt(next))rig.position.copy(next);
+}
+
+function locomotion(dt){if(!renderer.xr.isPresenting)return;const L=getStick(getSrc('left')),R=getStick(getSrc('right'));const dead=.12,lx=Math.abs(L.x)>dead?L.x:0,ly=Math.abs(L.y)>dead?L.y:0,rx=Math.abs(R.x)>dead?R.x:0;const q=new THREE.Quaternion();camera.getWorldQuaternion(q);const f=new THREE.Vector3(0,0,-1).applyQuaternion(q);f.y=0;f.normalize();const side=new THREE.Vector3(1,0,0).applyQuaternion(q);side.y=0;side.normalize();const next=rig.position.clone().add(f.multiplyScalar(-ly*2*dt)).add(side.multiplyScalar(lx*2*dt));next.x=THREE.MathUtils.clamp(next.x,-13.3,5.4);next.z=THREE.MathUtils.clamp(next.z,-4.9,4.9);if(!playerBlockedAt(next))rig.position.copy(next);if(rx){const hp=new THREE.Vector3();camera.getWorldPosition(hp);const before=hp.clone();rig.rotation.y-=rx*2.2*dt;camera.getWorldPosition(hp);rig.position.add(before.sub(hp))}}
+function trackVelocity(dt){for(const c of controllers){const p=handPos(c);if(c.userData.prevPos)c.userData.lastVelocity=p.clone().sub(c.userData.prevPos).divideScalar(Math.max(dt,.001));c.userData.prevPos=p}}
+
+// auto odevzdání po položení
+let zoneTimer=0;
+function autoServe(dt){if(!heldController&&isOnZone()&&fill>=40&&!servingLock){zoneTimer+=dt;if(zoneTimer>.35)gradeBeer()}else zoneTimer=0}
+
+document.querySelector('#pour').addEventListener('pointerdown',()=>{ensureAudio();desktop=true});document.querySelector('#pour').addEventListener('pointerup',()=>desktop=false);document.querySelector('#pour').addEventListener('pointerleave',()=>desktop=false);document.querySelector('#serve').onclick=()=>{ensureAudio();gradeBeer()};document.querySelector('#reset').onclick=()=>{ensureAudio();createMug()};
+createMug();chooseOrder();drawBoard();
+let last=performance.now(),decorFrame=0;
+renderer.setAnimationLoop(()=>{
+  const n=performance.now(),dt=Math.min(.04,(n-last)/1000);last=n;
+  decorFrame++;desktopLocomotion(dt);
+  locomotion(dt);
+  trackVelocity(dt);
+  updateTap();
+  updateBeerStream();
+  animateHands();
+  stepBeer(dt);
+  spill(dt);
+  updatePouredDrops(dt);
+  updateOverflow(dt);
+
+  // Dekorace se mohou počítat ob snímek bez viditelné ztráty plynulosti.
+  if(decorFrame%2===0){
+    updateSmoke(dt*2);
+    updatePerseids(dt*2);
+  }
+
+  updateOutdoor(dt);
+  heldMugCollision();
+  mugPhysics(dt);
+  autoServe(dt);
+  renderer.render(scene,camera)
+});
+document.addEventListener('visibilitychange',()=>{
+  last=performance.now();
+  if(document.hidden){
+    setLoopSound(pourGain,0);
+    setLoopSound(spillGain,0);
+  }
+});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+</script>
+</body>
+</html>
